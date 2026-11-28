@@ -183,6 +183,44 @@ def launch_control_validator(context: LaunchContext) -> list:
     ]
 
 
+def launch_predicted_trajectory_validator(context: LaunchContext) -> list:
+    """
+    Launch predicted_trajectory_validator without the control component.
+
+    It took over the checks of the control predicted trajectory (e.g. uncrossable_bound_departure) from control_validator.
+    Used with control:=false to evaluate the validator with the predicted_trajectory in the rosbag.
+    The remaps and parameters are the same as tier4_control_launch.
+    """
+    return [
+        Node(
+            package="autoware_predicted_trajectory_validator",
+            executable="autoware_predicted_trajectory_validator_node",
+            namespace="/control",
+            name="predicted_trajectory_validator",
+            output="screen",
+            parameters=[
+                get_vehicle_info_param_path(context),
+                get_control_param_path(
+                    "predicted_trajectory_validator", "predicted_trajectory_validator.param.yaml"
+                ),
+            ],
+            remappings=[
+                (
+                    "~/input/predicted_trajectory",
+                    "/control/trajectory_follower/lateral/predicted_trajectory",
+                ),
+                ("~/input/kinematics", "/localization/kinematic_state"),
+                ("~/input/measured_acceleration", "/localization/acceleration"),
+                ("~/input/operational_mode_state", "/api/operation_mode/state"),
+                ("~/input/lanelet2_map", "/map/vector_map"),
+                ("~/input/objects", "/perception/object_recognition/objects"),
+                ("~/input/pointcloud", "/perception/obstacle_segmentation/pointcloud"),
+                ("~/output/validation_status", "~/validation_status"),
+            ],
+        ),
+    ]
+
+
 def launch_collision_detector(context: LaunchContext) -> list:
     """
     Launch collision_detector without the control component.
@@ -233,6 +271,9 @@ def launch_optional_nodes(context: LaunchContext) -> list:
     if "control_validator" in nodes_list:
         optional_nodes.append(LogInfo(msg="launching control_validator......"))
         optional_nodes.extend(launch_control_validator(context))
+    if "predicted_trajectory_validator" in nodes_list:
+        optional_nodes.append(LogInfo(msg="launching predicted_trajectory_validator......"))
+        optional_nodes.extend(launch_predicted_trajectory_validator(context))
     if "collision_detector" in nodes_list:
         optional_nodes.append(LogInfo(msg="launching collision_detector......"))
         optional_nodes.extend(launch_collision_detector(context))
