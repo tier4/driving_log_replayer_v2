@@ -119,8 +119,12 @@ def launch_camera_2d_detector(context: LaunchContext) -> list:
                     AnyLaunchDescriptionSource(detector_launch_file.as_posix()),
                     launch_arguments={
                         "camera_name": f"camera{camera_id}",
-                        "camera_index": camera_id,
                         "input/image": f"/sensing/camera/camera{camera_id}/{image_type}",
+                        # the topics the camera-LiDAR fusion reads, as the edge ECU publishes them
+                        "output/rois": f"/perception/object_recognition/detection/rois{camera_id}",
+                        "output/mask": f"/perception/object_recognition/detection/mask{camera_id}",
+                        # decompress <image>/compressed unless the bag says its images are raw
+                        "use_decompress": conf.get("is_compressed_image", "true"),
                     }.items(),
                 ),
             ],
