@@ -1,5 +1,13 @@
 # Release Notes
 
+## Version 3.19.4
+
+Minor Tweak
+
+| Module   | Feature            | Brief summary                                             | Pull request                                                      | Contributor                             |
+| -------- | ------------------ | --------------------------------------------------------- | ----------------------------------------------------------------- | --------------------------------------- |
+| `common` | new optional nodes | add predicted_trajectory_validator to with_optional_nodes | [#461](https://github.com/tier4/driving_log_replayer_v2/pull/461) | [olikumar](https://github.com/olikumar) |
+
 ## Version 3.19.3
 
 Minor Tweak

@@ -2,6 +2,11 @@
 Changelog for package driving_log_replayer
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* feat(launch): add predicted_trajectory_validator to with_optional_nodes (`#461 <https://github.com/tier4/driving_log_replayer_v2/issues/461>`_)
+* Contributors: olikumar
+
 3.19.3 (2026-11-27)
 -------------------
 * feat(launch): add control_validator and collision_detector as with_optional_nodes (`#454 <https://github.com/tier4/driving_log_replayer_v2/issues/454>`_)
