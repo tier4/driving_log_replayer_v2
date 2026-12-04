@@ -40,6 +40,7 @@ from driving_log_replayer_v2.perception.analyze import analyze
 from driving_log_replayer_v2.perception.evaluation_manager import PerceptionEvaluationManager
 import driving_log_replayer_v2.perception.evaluator as perception_evaluator
 from driving_log_replayer_v2.perception.evaluator import PendingFrame
+from driving_log_replayer_v2.perception.evaluator import PendingGroundTruth
 from driving_log_replayer_v2.perception.evaluator import PerceptionInvalidReason
 from driving_log_replayer_v2.perception.models import PerceptionResult
 from driving_log_replayer_v2.perception.models import PerceptionScenario
@@ -237,6 +238,8 @@ def _compute_frame_all_impl(index: int) -> tuple:
             msg = f"deferred conversion returned invalid objects: {objects!r:.200}"
             raise TypeError(msg)
         kwargs = {**kwargs, "estimated_objects": objects}
+    if isinstance(kwargs["ground_truth_now_frame"], PendingGroundTruth):
+        kwargs = {**kwargs, "ground_truth_now_frame": kwargs["ground_truth_now_frame"].resolve(manager)}
     manager.frame_results = []  # no tracking metrics: the frame does not use the previous one
     frame = manager.add_frame_result(**kwargs)
     extra = None
@@ -802,7 +805,24 @@ class PerceptionRunner(Runner):
             )
 
 
-def evaluate(
+def evaluate(*args: Any, **kwargs: Any) -> None:
+    """Score a result bag (see `_evaluate`); DLR2_SCORE_PROFILE_ALL=<file> profiles all of it."""
+    profile_path = os.environ.get("DLR2_SCORE_PROFILE_ALL")
+    if not profile_path:
+        _evaluate(*args, **kwargs)
+        return
+    import cProfile  # noqa: PLC0415 - optional profiling
+
+    profiler = cProfile.Profile()
+    profiler.enable()
+    try:
+        _evaluate(*args, **kwargs)
+    finally:
+        profiler.disable()
+        profiler.dump_stats(profile_path)
+
+
+def _evaluate(
     scenario_path: str,
     rosbag_dir_path: str,
     t4_dataset_path: str,
