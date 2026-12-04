@@ -315,7 +315,47 @@ def launch_bag_recorder(context: LaunchContext) -> list:
         record_cmd += ["--use-sim-time"]
     if conf["storage"] == "mcap":
         record_cmd += ["--storage-preset-profile", "zstd_fast"]
-    return [ExecuteProcess(cmd=record_cmd)]
+    return [ExecuteProcess(cmd=record_cmd), *launch_speculative_scorer(conf)]
+
+
+def speculative_cache_dir(conf: dict) -> str:
+    return Path(conf["result_bag_path"]).parent.joinpath("score_cache").as_posix()
+
+
+def launch_speculative_scorer(conf: dict) -> list:
+    """Score the perception frames while they are recorded (see perception/speculative.py)."""
+    if (
+        conf.get("score_speculative", "false") != "true"
+        or conf["use_case"] != "perception"
+        or conf["storage"] != "sqlite3"
+    ):
+        return []
+    cmd = [
+        "python3",
+        "-m",
+        "driving_log_replayer_v2.perception.speculative",
+        "--result-bag-dir",
+        conf["result_bag_path"],
+        "--cache-dir",
+        speculative_cache_dir(conf),
+        "--scenario-path",
+        conf["scenario_path"],
+        "--t4-dataset-path",
+        conf["t4_dataset_path"],
+        "--evaluation-detection-topic-regex",
+        conf["evaluation_detection_topic_regex"],
+        "--evaluation-tracking-topic-regex",
+        conf["evaluation_tracking_topic_regex"],
+        "--evaluation-prediction-topic-regex",
+        conf["evaluation_prediction_topic_regex"],
+        "--degradation-topic",
+        conf["degradation_topic"],
+        "--ignore-frames",
+        conf["ignore_frames"],
+        "--ignore-target-uuids",
+        conf["ignore_target_uuids"],
+    ]
+    return [ExecuteProcess(cmd=cmd, output="log")]
 
 
 def _append_perception_reproducer_options(cmd: list[str], reproducer_config: dict) -> None:

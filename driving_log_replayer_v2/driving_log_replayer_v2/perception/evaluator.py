@@ -275,7 +275,7 @@ class PerceptionEvaluator(Evaluator):
             # Parallel scoring: matching and frame evaluation run later in worker processes.
             # Without tracking metrics a frame result does not depend on the previous one.
             frame_result = PendingFrame(len(DEFERRED_FRAMES))
-            DEFERRED_FRAMES.append((self.__evaluator, add_kwargs))
+            DEFERRED_FRAMES.append((self.__evaluator, add_kwargs, self.__evaluation_topic))
         else:
             frame_result = self.__evaluator.add_frame_result(**add_kwargs)
 

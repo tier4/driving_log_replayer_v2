@@ -137,6 +137,9 @@ def perception() -> ProcessInfo:
         os.environ.setdefault(
             "DLR2_SCORE_WORKERS", str(score_workers(conf.get("score_workers", "1")))
         )
+        cache_dir = Path(conf["result_bag_path"]).parent.joinpath("score_cache")
+        if conf.get("score_speculative", "false") == "true":
+            os.environ.setdefault("DLR2_SCORE_CACHE", cache_dir.as_posix())
         evaluate_perception(
             conf["scenario_path"],
             conf["result_bag_path"],
@@ -156,6 +159,7 @@ def perception() -> ProcessInfo:
             conf["analysis_distance_interval"],
             "evaluation_only" if on_success else conf["result_bag_mode"],
         )
+        shutil.rmtree(cache_dir, ignore_errors=True)  # speculative scoring results, not a result
         copy_path = Path(conf["result_archive_path"]).joinpath("result_bag")
         if on_success and not last_result_success(absolute_result_jsonl_path):
             shutil.move(copy_path.as_posix(), copy_path.with_name("result_bag_evaluation").as_posix())

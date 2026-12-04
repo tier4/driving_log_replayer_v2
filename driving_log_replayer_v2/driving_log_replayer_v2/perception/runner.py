@@ -39,6 +39,7 @@ from std_msgs.msg import Header
 from std_msgs.msg import String
 
 from driving_log_replayer_v2.evaluator import DLREvaluatorV2
+from driving_log_replayer_v2.perception import score_cache
 from driving_log_replayer_v2.perception.analyze import analyze
 from driving_log_replayer_v2.perception.evaluation_manager import PerceptionEvaluationManager
 import driving_log_replayer_v2.perception.evaluator as perception_evaluator
@@ -281,7 +282,19 @@ def _compute_frame_all(index: int) -> tuple:
 
 def _compute_frame_all_impl(index: int) -> tuple:
     pending, need, perc_result, compact = _PARALLEL_FRAMES
-    manager, kwargs = pending[index]
+    manager, kwargs, _ = pending[index]
+    return compute_frame(manager, kwargs, need.get(index), perc_result, compact=compact)
+
+
+def compute_frame(
+    manager: Any, kwargs: dict, header: Header | None, perc_result: Any, *, compact: bool
+) -> tuple:
+    """
+    Compute one deferred frame: matching, evaluation, and criteria/markers when `header` is set.
+
+    Depends only on its arguments (no tracking metrics): the parallel scoring workers and the
+    speculative scorer (perception/speculative.py) compute the same result from the same message.
+    """
     if callable(kwargs["estimated_objects"]):
         # deferred conversion of the estimated objects (see PerceptionEvaluator.evaluate_frame)
         objects = kwargs["estimated_objects"]()
@@ -294,7 +307,6 @@ def _compute_frame_all_impl(index: int) -> tuple:
     manager.frame_results = []  # no tracking metrics: the frame does not use the previous one
     frame = manager.add_frame_result(**kwargs)
     extra = None
-    header = need.get(index)
     if header is not None:
         marker_ground_truth, marker_results = convert_to_ros_msg(frame, header)
         extra = (
@@ -442,7 +454,7 @@ class PerceptionRunner(Runner):
             flush=True,
         )
 
-    def _resolve_deferred_frames(self, pending: list) -> None:
+    def _resolve_deferred_frames(self, pending: list) -> None:  # noqa: C901, PLR0912
         """
         Compute the deferred frames in workers and put the results in place, in order.
 
@@ -466,16 +478,28 @@ class PerceptionRunner(Runner):
         _PARALLEL_FRAMES = (pending, need, self.perc_result, compact)
         if not compact:
             _register_exact_transport()  # the parent keeps the workers' frames themselves
+        cached = score_cache.load_all(pending, need) if compact else {}
+        todo = [index for index in range(len(pending)) if index not in cached]
         try:
             ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(self._score_workers) as pool:
-                chunk = max(1, len(pending) // (self._score_workers * 8))
-                results = pool.map(_compute_frame_all, range(len(pending)), chunksize=chunk)
+            computed: list = []
+            if todo:
+                with ctx.Pool(min(self._score_workers, len(todo))) as pool:
+                    chunk = max(1, len(todo) // (self._score_workers * 8))
+                    computed = pool.map(_compute_frame_all, todo, chunksize=chunk)
         finally:
             _PARALLEL_FRAMES = None
+        results = [cached.get(index) for index in range(len(pending))]
+        for index, result in zip(todo, computed, strict=True):
+            results[index] = result
+        if cached:
+            print(  # noqa: T201 - one line for the scoring log
+                f"[score-timing] speculative cache: {len(cached)} of {len(pending)} frames",
+                flush=True,
+            )
         frames: list = []
         self._precomputed_by_index = {}
-        for index, ((manager, _), result) in enumerate(zip(pending, results, strict=True)):
+        for index, ((manager, _, _), result) in enumerate(zip(pending, results, strict=True)):
             if compact:
                 frame_name, detection_frame, blob, extra = result
                 frame = PickledFrameResult(frame_name, detection_frame, blob)
@@ -894,6 +918,8 @@ def _evaluate(
     analysis_distance_interval: str,
     result_bag_mode: str = "full",
 ) -> None:
+    if score_cache.cache_dir() is not None:
+        score_cache.configure(scenario_path, t4_dataset_path)  # frames scored during the replay
     evaluation_topics_with_task = load_evaluation_topics(
         evaluation_detection_topic_regex,
         evaluation_tracking_topic_regex,
