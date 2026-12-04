@@ -108,8 +108,19 @@ def last_result_success(result_jsonl: Path) -> bool:
 def score_workers(value: str) -> int:
     """Return the number of scoring processes for the `score_workers` launch argument."""
     if value.strip().lower() == "auto":
-        return max(1, min(16, len(os.sched_getaffinity(0))))
+        return max(1, min(16, len(os.sched_getaffinity(0)), _cgroup_cpu_limit()))
     return max(1, int(value))
+
+
+def _cgroup_cpu_limit() -> int:
+    """CPUs allowed by the cgroup v2 quota (cpu.max), e.g. a pod CPU limit; 1024 if unlimited."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+    except (OSError, ValueError):
+        return 1024
+    if quota == "max":
+        return 1024
+    return max(1, int(int(quota) // int(period)))
 
 
 def perception() -> ProcessInfo:
