@@ -13,6 +13,8 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+import json
+import os
 from os.path import expandvars
 from pathlib import Path
 import shutil
@@ -96,13 +98,18 @@ def localization(conf: dict[str, str]) -> ProcessInfo:
 
 def last_result_success(result_jsonl: Path) -> bool:
     """Return Result.Success of the last line of result.jsonl (False if it cannot be read)."""
-    import json
-
     try:
         last = result_jsonl.read_text().strip().splitlines()[-1]
         return bool(json.loads(last)["Result"]["Success"])
     except (OSError, IndexError, KeyError, ValueError):
         return False
+
+
+def score_workers(value: str) -> int:
+    """Return the number of scoring processes for the `score_workers` launch argument."""
+    if value.strip().lower() == "auto":
+        return max(1, min(16, len(os.sched_getaffinity(0))))
+    return max(1, int(value))
 
 
 def perception() -> ProcessInfo:
@@ -115,6 +122,10 @@ def perception() -> ProcessInfo:
         # a passed case keeps only the small copy, a failed one keeps the full replay bag for
         # review (and the small copy, with the evaluation topics, in the result archive).
         on_success = conf["result_bag_mode"] == "evaluation_only_on_success"
+        # an explicit DLR2_SCORE_WORKERS in the environment wins over the launch argument
+        os.environ.setdefault(
+            "DLR2_SCORE_WORKERS", str(score_workers(conf.get("score_workers", "1")))
+        )
         evaluate_perception(
             conf["scenario_path"],
             conf["result_bag_path"],
