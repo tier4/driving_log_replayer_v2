@@ -31,6 +31,7 @@ from rosbag2_py import ConverterOptions
 from rosbag2_py import Reindexer
 from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
+from rosbag2_py import StorageFilter
 from rosbag2_py import StorageOptions
 from rosbag2_py import TopicMetadata
 from rosidl_runtime_py.utilities import get_message
@@ -70,6 +71,8 @@ class RosBagManager:
     LOCALIZATION_KINEMATIC_STATE = "/localization/kinematic_state"
     PROCESSING_TIME_CHECKER_TOPIC = "/system/processing_time_checker/metrics"
     MAX_PENDING_MESSAGES = 100
+    RESULT_BAG_MODE_FULL = "full"
+    RESULT_BAG_MODE_EVALUATION_ONLY = "evaluation_only"
 
     def __init__(
         self,
@@ -78,11 +81,32 @@ class RosBagManager:
         storage_type: str,
         evaluation_topics: list[str],
         external_record_topics: list[TopicMetadata] | None = None,
+        result_bag_mode: str = RESULT_BAG_MODE_FULL,
     ) -> None:
+        """
+        Initialize the rosbag reader, the rosbag writer and the tf buffer.
+
+        Args:
+            bag_dir (str): The directory of the input rosbag.
+            output_bag_dir (str): The directory of the output rosbag.
+            storage_type (str): The storage type of the output rosbag.
+            evaluation_topics (list[str]): The topics to be yielded for evaluation.
+            external_record_topics (list[TopicMetadata] | None): The topics written by `write_results`.
+            result_bag_mode (str): "full" copies every message of the input rosbag to the output rosbag. "evaluation_only" reads and copies only the topics used by the post process (tf, kinematic state, processing time and evaluation topics).
+
+        """
+        if result_bag_mode not in (
+            self.RESULT_BAG_MODE_FULL,
+            self.RESULT_BAG_MODE_EVALUATION_ONLY,
+        ):
+            err_msg = f"Invalid result_bag_mode: {result_bag_mode}"
+            raise ValueError(err_msg)
         self._reader: SequentialReader
         self._writer: SequentialWriter
         self._writer_storage_options: StorageOptions
         self._evaluation_topics: list[str]
+        self._used_topics: frozenset[str]
+        self._copy_all_topics: bool = result_bag_mode == self.RESULT_BAG_MODE_FULL
         self._topic_name2type: dict[str, str] = {}
         self._last_subscribed_timestamp_nanosec: int
         self._tf_buffer: Buffer
@@ -94,10 +118,24 @@ class RosBagManager:
 
         converter_options = self._get_default_converter_options()
 
+        # topics whose messages are used by this class or yielded for evaluation
+        self._used_topics = frozenset(
+            [
+                self.TF,
+                self.TF_STATIC,
+                self.LOCALIZATION_KINEMATIC_STATE,
+                self.PROCESSING_TIME_CHECKER_TOPIC,
+                *evaluation_topics,
+            ]
+        )
+
         # rosbag reader
         storage_options = self._get_storage_options(bag_dir, "")  # Automatically detect storage id
         self._reader = SequentialReader()
         self._reader.open(storage_options, converter_options)
+        if not self._copy_all_topics:
+            # do not even read the unused messages from the storage
+            self._reader.set_filter(StorageFilter(topics=sorted(self._used_topics)))
 
         # rosbag writer
         self._writer_storage_options = self._get_storage_options(output_bag_dir, storage_type)
@@ -106,7 +144,8 @@ class RosBagManager:
 
         # writer preparation
         for topic_type in self._reader.get_all_topics_and_types():
-            self._writer.create_topic(topic_type)
+            if self._copy_all_topics or topic_type.name in self._used_topics:
+                self._writer.create_topic(topic_type)
             self._topic_name2type[topic_type.name] = topic_type.type
         if external_record_topics is not None:
             for topic_type in external_record_topics:
@@ -200,7 +239,14 @@ class RosBagManager:
         subscribed_timestamp_nanosec = 0
         while self._reader.has_next():
             topic_name, msg_bytes, subscribed_timestamp_nanosec = self._reader.read_next()
-            self._writer.write(topic_name, msg_bytes, subscribed_timestamp_nanosec)
+            is_used = topic_name in self._used_topics
+            if self._copy_all_topics or is_used:
+                self._writer.write(topic_name, msg_bytes, subscribed_timestamp_nanosec)
+            if not is_used:
+                # NOTE: Unused messages (e.g. images and point clouds) are not deserialized.
+                #       They change neither the tf buffer nor the pending queue, so the check of
+                #       the pending queue below has the same result as in the previous iteration.
+                continue
             msg = deserialize_message(msg_bytes, get_message(self._topic_name2type[topic_name]))
 
             # store for transform lookup

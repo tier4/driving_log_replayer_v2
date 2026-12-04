@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from typing import TYPE_CHECKING
@@ -47,6 +48,8 @@ from driving_log_replayer_v2.post_process.runner import Runner
 from driving_log_replayer_v2.post_process.runner import UseCaseInfo
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from geometry_msgs.msg import TransformStamped
     from perception_eval.common.object import DynamicObject
     from perception_eval.config import PerceptionEvaluationConfig
@@ -65,26 +68,55 @@ PerceptionMsgType = TypeVar("PerceptionMsgType", DetectedObjects, TrackedObjects
 @dataclass(frozen=True, slots=True)
 class PerceptionEvalData:
     interpolation: bool
-    estimated_objects: list[DynamicObject] | str  # str for error message
+    # str for error message, Callable for the conversion deferred until ground truth is found
+    estimated_objects: list[DynamicObject] | str | Callable[[], list[DynamicObject] | str]
 
 
 def convert_to_perception_eval(
     msg: PerceptionMsgType,
     subscribed_timestamp_nanosec: int,
     evaluation_config: PerceptionEvaluationConfig,
+    *,
+    defer_conversion: bool = False,
 ) -> ConvertedData:
-    """Convert ROS message to PerceptionEvalData."""
+    """
+    Convert ROS message to PerceptionEvalData.
+
+    Args:
+        msg (PerceptionMsgType): The ROS message to be converted.
+        subscribed_timestamp_nanosec (int): The timestamp when the message was subscribed, in nanoseconds.
+        evaluation_config (PerceptionEvaluationConfig): The evaluation config of the topic.
+        defer_conversion (bool): If True, the objects are not converted here. `estimated_objects` is the error message if the objects are known to be invalid, otherwise a callable which converts them. PerceptionEvaluator calls it only when ground truth is found.
+
+    Returns:
+        ConvertedData: The converted data.
+
+    """
     header_timestamp_microsec: int = eval_conversions.unix_time_microsec_from_ros_msg(msg.header)
     subscribed_timestamp_microsec: int = eval_conversions.unix_time_microsec_from_ros_time_nanosec(
         subscribed_timestamp_nanosec
     )
-    estimated_objects: list[DynamicObject] | str = (
-        eval_conversions.list_dynamic_object_from_ros_msg(
+    estimated_objects: list[DynamicObject] | str | Callable[[], list[DynamicObject] | str]
+    if defer_conversion:
+        # NOTE: The only invalid case of the conversion is checked now, because
+        #       INVALID_ESTIMATED_OBJECTS has priority over NO_GROUND_TRUTH in the evaluator.
+        invalid_footprint = eval_conversions.find_invalid_footprint(msg.objects)
+        estimated_objects = (
+            invalid_footprint
+            if invalid_footprint is not None
+            else partial(
+                eval_conversions.list_dynamic_object_from_ros_msg,
+                header_timestamp_microsec,
+                msg.objects,
+                evaluation_config,
+            )
+        )
+    else:
+        estimated_objects = eval_conversions.list_dynamic_object_from_ros_msg(
             header_timestamp_microsec,
             msg.objects,
             evaluation_config,
         )
-    )
     if isinstance(msg, DetectedObjects):
         interpolation: bool = False
     elif isinstance(msg, TrackedObjects | PredictedObjects):
@@ -133,6 +165,7 @@ class PerceptionRunner(Runner):
         enable_analysis: str,
         analysis_max_distance: str,
         analysis_distance_interval: str,
+        result_bag_mode: str = "full",
     ) -> None:
         # additional instance variables
         self._enable_metrics_details = enable_metrics_details
@@ -152,6 +185,7 @@ class PerceptionRunner(Runner):
             degradation_topic,
             ignore_frames,
             enable_analysis,
+            result_bag_mode,
         )
 
         # NOTE: the parsed setting is taken from the evaluation manager because the scenario is
@@ -267,10 +301,12 @@ class PerceptionRunner(Runner):
             return convert_to_planning_factor(msg, subscribed_timestamp_nanosec, topic_name)
 
         # convert ros to perception_eval
+        # NOTE: The objects are converted by the evaluator only when ground truth is found.
         return convert_to_perception_eval(
             msg,
             subscribed_timestamp_nanosec,
             self.perc_eval_manager.get_evaluation_config(topic_name),
+            defer_conversion=True,
         )
 
     def _write_result(
@@ -471,6 +507,7 @@ def evaluate(
     enable_analysis: str,
     analysis_max_distance: str,
     analysis_distance_interval: str,
+    result_bag_mode: str = "full",
 ) -> None:
     evaluation_topics_with_task = load_evaluation_topics(
         evaluation_detection_topic_regex,
@@ -493,6 +530,7 @@ def evaluate(
         enable_analysis,
         analysis_max_distance,
         analysis_distance_interval,
+        result_bag_mode,
     )
 
     runner.evaluate()
@@ -568,6 +606,12 @@ def parse_args() -> argparse.Namespace:
         default="150",
         help="Distance interval for analysis.",
     )
+    parser.add_argument(
+        "--result-bag-mode",
+        default="full",
+        choices=["full", "evaluation_only"],
+        help="Topics written to the output rosbag. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation.",
+    )
     return parser.parse_args()
 
 
@@ -590,6 +634,7 @@ def main() -> None:
         args.enable_analysis,
         args.analysis_max_distance,
         args.analysis_distance_interval,
+        args.result_bag_mode,
     )
 
 

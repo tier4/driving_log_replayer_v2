@@ -24,6 +24,7 @@ from launch.actions import IncludeLaunchDescription
 from launch.actions import LogInfo
 from launch.actions import TimerAction
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 import yaml
 
 from driving_log_replayer_v2.launch.profile import build_record_topic_regex
@@ -121,6 +122,67 @@ def get_pre_task_before_play_rosbag(
     )
 
 
+def get_ready_publisher_topics(conf: dict) -> str:
+    """Return the comma separated topics that must be published before playing the rosbag."""
+    if conf["play_ready_publisher_topics"] == "None":
+        return ""
+    if conf["play_ready_publisher_topics"] != "":
+        return conf["play_ready_publisher_topics"]
+    # NOTE: argument has higher priority than scenario setting
+    if conf.get("degradation_topic", "") not in ("", "None"):
+        return conf["degradation_topic"]
+    with Path(conf["scenario_path"]).open("r") as f:
+        scenario_data = yaml.safe_load(f)
+    degradation_topic = scenario_data.get("Evaluation", {}).get("degradation_topic")
+    if isinstance(degradation_topic, str) and degradation_topic != "":
+        return degradation_topic
+    return "/perception/object_recognition/objects"
+
+
+def get_delay_before_play_rosbag(
+    context: LaunchContext,
+    name: str,
+    publish_list: list[str],
+    remap_list: list[str],
+    on_exit: Node | ExecuteProcess | TimerAction,
+) -> Node | ExecuteProcess:
+    """
+    Return the action that delays on_exit.
+
+    With play_start:=ready, it waits until Autoware is ready, at most play_delay seconds.
+    Otherwise, it sleeps play_delay seconds.
+    """
+    conf = context.launch_configurations
+    if conf["play_start"] != "ready":
+        return ExecuteProcess(cmd=["sleep", conf["play_delay"]], on_exit=[on_exit])
+    connected_regex = conf["play_ready_connected_regex"]
+    str_params = {
+        "input_bag": conf["input_bag"],
+        "publish_topics": ",".join(publish_list[1:]),
+        "remap_topics": ",".join(remap.split(":=")[0] for remap in remap_list[1:]),
+        "subscriber_topic_regex": conf["play_ready_subscriber_regex"],
+        "publisher_topics": get_ready_publisher_topics(conf),
+        "connected_topic_regex": "" if connected_regex == "None" else connected_regex,
+    }
+    return Node(
+        package="driving_log_replayer_v2",
+        namespace="/driving_log_replayer_v2",
+        executable="wait_for_autoware_ready.py",
+        output="screen",
+        name=name,
+        parameters=[
+            {
+                "use_sim_time": False,  # /clock is not published before play rosbag
+                "settle_time": float(conf["play_ready_settle_time"]),
+                "timeout": float(conf["play_delay"]),
+            }
+            # keep a regex as a string, do not let launch parse it as yaml
+            | {k: ParameterValue(v, value_type=str) for k, v in str_params.items()}
+        ],
+        on_exit=[on_exit],
+    )
+
+
 def get_rosbag_timestamp_offset(play_cmd: list[str], context: LaunchContext) -> list[str]:
     conf = context.launch_configurations
     if conf["time_offset"] == "{}":
@@ -166,6 +228,35 @@ def launch_bag_player(
     remap_list.extend(user_defined_remap(conf))
     if len(remap_list) != 1:
         play_cmd.extend(remap_list)
+    if conf.get("player_control", "none") == "stepped":
+        # The controller starts the player paused and drives it through its pause/resume
+        # services, so playback never runs ahead of the done topic by more than the tolerance.
+        controller = (
+            Path(get_package_prefix("driving_log_replayer_v2"))
+            .joinpath("lib", "driving_log_replayer_v2", "stepped_player.py")
+            .as_posix()
+        )
+        play_cmd = [
+            "python3",
+            controller,
+            "--done-topic",
+            conf["player_done_topic"],
+            "--done-tolerance",
+            conf["player_done_tolerance"],
+            "--step-sec",
+            conf["player_step_sec"],
+            "--max-rate-hint",
+            conf["player_max_rate"],
+            "--step-timeout",
+            conf["player_step_timeout"],
+            *(
+                ["--trigger-topic", conf["player_trigger_topic"]]
+                if conf.get("player_trigger_topic", "")
+                else []
+            ),
+            "--",
+            *play_cmd,
+        ]
     bag_player = (
         ExecuteProcess(
             cmd=play_cmd,
@@ -175,12 +266,16 @@ def launch_bag_player(
         if conf["record_only"] == "true"
         else ExecuteProcess(cmd=play_cmd, output="screen")
     )
-    delay_player_for_pre_task = ExecuteProcess(
-        cmd=["sleep", conf["play_delay"]], on_exit=[bag_player]
+    delay_player_for_pre_task = get_delay_before_play_rosbag(
+        context, "wait_for_autoware_ready_after_pre_task", publish_list, remap_list, bag_player
     )
     pre_task_player = get_pre_task_before_play_rosbag(context, on_exit=delay_player_for_pre_task)
-    delay_player_for_autoware = ExecuteProcess(
-        cmd=["sleep", conf["play_delay"]], on_exit=[pre_task_player]
+    delay_player_for_autoware = get_delay_before_play_rosbag(
+        context,
+        "wait_for_autoware_ready_before_pre_task",
+        publish_list,
+        remap_list,
+        pre_task_player,
     )
     return [
         delay_player_for_autoware,

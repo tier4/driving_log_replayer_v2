@@ -95,6 +95,11 @@ def get_launch_arguments() -> list:
     t4_dataset_path
     play_rate
     play_delay
+    play_start
+    play_ready_subscriber_regex
+    play_ready_publisher_topics
+    play_ready_connected_regex
+    play_ready_settle_time
     with_autoware
     record_only
     override_topics_regex
@@ -145,6 +150,66 @@ def get_launch_arguments() -> list:
     )
     add_launch_arg("play_rate", default_value="1.0", description="ros2 bag play rate")
     add_launch_arg("play_delay", default_value="10.0", description="ros2 bag play delay")
+    add_launch_arg(
+        "play_start",
+        default_value="delay",
+        description="When to start ros2 bag play. delay: sleep play_delay before and after the pre-task. ready: wait until Autoware is ready instead of sleeping, with play_delay as the timeout of each wait.",
+    )
+    add_launch_arg(
+        "player_control",
+        default_value="none",
+        description="none: ros2 bag play runs at play_rate. stepped: a controller pauses the player whenever the done topic lags behind the bag clock, and lets it run at player_max_rate while Autoware keeps up.",
+    )
+    add_launch_arg(
+        "player_done_topic",
+        default_value="/perception/object_recognition/objects",
+        description="Used with player_control:=stepped. Output topic whose header stamp shows how far Autoware has processed the bag.",
+    )
+    add_launch_arg(
+        "player_max_rate",
+        default_value="1.0",
+        description="Used with player_control:=stepped. Player rate while Autoware keeps up.",
+    )
+    add_launch_arg(
+        "player_step_timeout",
+        default_value="5.0",
+        description="Used with player_control:=stepped. Wall seconds to wait for the done topics before playing on (a scan a node drops never produces output).",
+    )
+    add_launch_arg(
+        "player_trigger_topic",
+        default_value="",
+        description="Used with player_control:=stepped. A played topic with one message per lidar scan; the player is held after each message until the done topics have reached it. Empty: fixed steps of player_step_sec.",
+    )
+    add_launch_arg(
+        "player_step_sec",
+        default_value="0.1",
+        description="Used with player_control:=stepped. Bag seconds between two checks of the done topic.",
+    )
+    add_launch_arg(
+        "player_done_tolerance",
+        default_value="0.3",
+        description="Used with player_control:=stepped. Bag seconds the done topic may lag behind the bag clock.",
+    )
+    add_launch_arg(
+        "play_ready_subscriber_regex",
+        default_value=r"^/sensing/lidar/.*_packets$,^/sensing/lidar/.*/pointcloud_raw(_ex)?$,^/tf$",
+        description="Used with play_start:=ready. Comma separated regexes. Every topic played from the rosbag that matches one of them must have a subscriber.",
+    )
+    add_launch_arg(
+        "play_ready_publisher_topics",
+        default_value="",
+        description="Used with play_start:=ready. Comma separated topics that must have a publisher. If omitted, the degradation topic (argument, then scenario, then /perception/object_recognition/objects). Set 'None' to disable.",
+    )
+    add_launch_arg(
+        "play_ready_connected_regex",
+        default_value=r"^/perception/object_recognition/detection/.*objects$",
+        description="Used with play_start:=ready. Comma separated regexes. Every matching topic that has a subscriber must also have a publisher. Set 'None' to disable.",
+    )
+    add_launch_arg(
+        "play_ready_settle_time",
+        default_value="2.0",
+        description="Used with play_start:=ready. Seconds (wall time) for which the ready condition must hold continuously.",
+    )
     add_launch_arg(
         "with_autoware",
         default_value="true",

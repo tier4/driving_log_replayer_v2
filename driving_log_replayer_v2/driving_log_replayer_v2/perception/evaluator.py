@@ -159,10 +159,11 @@ class PerceptionEvaluator(Evaluator):
     ) -> FrameResult:
         # skip evaluation if data conversion fails
         data: PerceptionEvalData = converted_data.data
-        if not (
-            isinstance(data.estimated_objects, list)
-            and all(isinstance(obj, DynamicObject) for obj in data.estimated_objects)
-        ):
+        estimated_objects = data.estimated_objects
+        # NOTE: A callable is the conversion deferred by the runner. It is called only after ground
+        #       truth is found, because the objects of a frame without ground truth are not used.
+        is_deferred = callable(estimated_objects)
+        if not is_deferred and not self.__is_valid_estimated_objects(estimated_objects):
             self.__logger.warning(
                 "Estimated objects is invalid for timestamp: %s", converted_data.header_timestamp
             )
@@ -179,10 +180,19 @@ class PerceptionEvaluator(Evaluator):
             )
             return self.__skip_frame(PerceptionInvalidReason.NO_GROUND_TRUTH)
 
+        if is_deferred:
+            estimated_objects = estimated_objects()
+            if not self.__is_valid_estimated_objects(estimated_objects):
+                self.__logger.warning(
+                    "Estimated objects is invalid for timestamp: %s",
+                    converted_data.header_timestamp,
+                )
+                return self.__skip_frame(PerceptionInvalidReason.INVALID_ESTIMATED_OBJECTS)
+
         frame_result: PerceptionFrameResult = self.__evaluator.add_frame_result(
             unix_time=converted_data.header_timestamp,
             ground_truth_now_frame=ground_truth_now_frame,
-            estimated_objects=data.estimated_objects,
+            estimated_objects=estimated_objects,
             critical_object_filter_config=self.__critical_object_filter_config,
             frame_pass_fail_config=self.__frame_pass_fail_config,
         )
@@ -410,6 +420,13 @@ class PerceptionEvaluator(Evaluator):
             (evaluation_task == "detection" and self.__frame_id_str == "base_link")
             or (evaluation_task in ("tracking", "prediction") and self.__frame_id_str == "map")
             or (evaluation_task == "fp_validation" and self.__frame_id_str in ("base_link", "map"))
+        )
+
+    @staticmethod
+    def __is_valid_estimated_objects(estimated_objects: list[DynamicObject] | str) -> bool:
+        """Whether the conversion of the estimated objects succeeded."""
+        return isinstance(estimated_objects, list) and all(
+            isinstance(obj, DynamicObject) for obj in estimated_objects
         )
 
     def __skip_frame(self, invalid_reason: PerceptionInvalidReason) -> FrameResult:

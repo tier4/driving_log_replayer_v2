@@ -117,6 +117,7 @@ def perception() -> ProcessInfo:
             conf["enable_analysis"],
             conf["analysis_max_distance"],
             conf["analysis_distance_interval"],
+            conf["result_bag_mode"],
         )
         shutil.rmtree(
             Path(conf["result_bag_path"]).as_posix(),
