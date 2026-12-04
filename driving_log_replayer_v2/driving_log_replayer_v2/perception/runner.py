@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from functools import partial
 import gc
 import multiprocessing
+from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
 import pickle
+import sys
 import time
 from typing import Any
 from typing import TYPE_CHECKING
@@ -207,6 +209,40 @@ class PickledFrameResult:
 
 
 _WORKER_PROFILE: list = []
+
+
+def _rebuild_from_state(cls: type, state: dict) -> Any:
+    obj = cls.__new__(cls)
+    obj.__dict__.update(state)
+    return obj
+
+
+def _reduce_by_state(obj: Any) -> tuple:
+    return _rebuild_from_state, (type(obj), obj.__dict__)
+
+
+def _register_exact_transport() -> None:
+    """
+    Send perception_eval objects from the scoring workers as exact copies of their state.
+
+    Many perception_eval classes pickle as "call the constructor again with the original
+    arguments" (`__reduce__`). That loses changes made after construction: e.g. the interpolated
+    ego pose set with `TransformDict.__setitem__` (FrameGroundTruth and TransformDict rebuild from
+    the matrices they were created with), and Map recomputes its APs. The serial scorer works on
+    the objects themselves, so the workers' frames must arrive unchanged. Only the pool transport
+    (ForkingPickler) is affected; scene_result.pkl is still written with the classes' own pickling.
+    """
+    for module_name, module in list(sys.modules.items()):
+        if module is None or not module_name.startswith("perception_eval."):
+            continue
+        for cls in vars(module).values():
+            if (
+                isinstance(cls, type)
+                and cls.__module__ == module_name
+                and getattr(cls, "__reduce__", None) is not object.__reduce__
+                and "__slots__" not in vars(cls)
+            ):
+                ForkingPickler.register(cls, _reduce_by_state)
 
 
 def _encode_objects(computed: tuple) -> tuple:
@@ -428,6 +464,8 @@ class PerceptionRunner(Runner):
         compact = self._enable_metrics_details != "true"
         global _PARALLEL_FRAMES  # noqa: PLW0603 - read by forked workers, see _compute_frame_all
         _PARALLEL_FRAMES = (pending, need, self.perc_result, compact)
+        if not compact:
+            _register_exact_transport()  # the parent keeps the workers' frames themselves
         try:
             ctx = multiprocessing.get_context("fork")
             with ctx.Pool(self._score_workers) as pool:
