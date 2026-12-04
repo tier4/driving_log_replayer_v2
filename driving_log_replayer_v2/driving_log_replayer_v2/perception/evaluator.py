@@ -46,6 +46,18 @@ if TYPE_CHECKING:
     from driving_log_replayer_v2.post_process.runner import ConvertedData
 
 
+#: Set to a list by the runner in parallel-scoring mode: (manager, add_frame_result kwargs) per
+#: frame, in reading order. None = evaluate every frame immediately (the normal path).
+DEFERRED_FRAMES: list | None = None
+
+
+class PendingFrame:
+    """Placeholder for a frame result computed later by a scoring worker (index into DEFERRED_FRAMES)."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+
 class PerceptionInvalidReason(InvalidReason):
     INVALID_ESTIMATED_OBJECTS = "Invalid Estimated Objects"
     NO_GROUND_TRUTH = "No Ground Truth"
@@ -180,7 +192,12 @@ class PerceptionEvaluator(Evaluator):
             )
             return self.__skip_frame(PerceptionInvalidReason.NO_GROUND_TRUTH)
 
-        if is_deferred:
+        defer = (
+            DEFERRED_FRAMES is not None and self.__evaluator.metrics_config.tracking_config is None
+        )
+        # In parallel scoring the conversion runs in the worker too: the only invalid case of a
+        # deferred conversion (invalid footprint) was already checked before it was deferred.
+        if is_deferred and not defer:
             estimated_objects = estimated_objects()
             if not self.__is_valid_estimated_objects(estimated_objects):
                 self.__logger.warning(
@@ -189,13 +206,20 @@ class PerceptionEvaluator(Evaluator):
                 )
                 return self.__skip_frame(PerceptionInvalidReason.INVALID_ESTIMATED_OBJECTS)
 
-        frame_result: PerceptionFrameResult = self.__evaluator.add_frame_result(
-            unix_time=converted_data.header_timestamp,
-            ground_truth_now_frame=ground_truth_now_frame,
-            estimated_objects=estimated_objects,
-            critical_object_filter_config=self.__critical_object_filter_config,
-            frame_pass_fail_config=self.__frame_pass_fail_config,
-        )
+        add_kwargs = {
+            "unix_time": converted_data.header_timestamp,
+            "ground_truth_now_frame": ground_truth_now_frame,
+            "estimated_objects": estimated_objects,
+            "critical_object_filter_config": self.__critical_object_filter_config,
+            "frame_pass_fail_config": self.__frame_pass_fail_config,
+        }
+        if defer:
+            # Parallel scoring: matching and frame evaluation run later in worker processes.
+            # Without tracking metrics a frame result does not depend on the previous one.
+            frame_result = PendingFrame(len(DEFERRED_FRAMES))
+            DEFERRED_FRAMES.append((self.__evaluator, add_kwargs))
+        else:
+            frame_result = self.__evaluator.add_frame_result(**add_kwargs)
 
         # NOTE: frame result is retained within `self.__evaluator` (i.e., it is also saved in the pkl).
         # However, it is not included in the results of criteria calculations or in metrics such as mAP calculated by `log`.

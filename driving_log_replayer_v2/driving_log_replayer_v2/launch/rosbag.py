@@ -193,9 +193,9 @@ def get_rosbag_timestamp_offset(play_cmd: list[str], context: LaunchContext) -> 
         play_cmd.extend(["--start-offset", str(start)])
     duration = time_offset.get("duration", None)
     if duration is not None:
-        play_rate = float(conf["play_rate"])
-        duration = duration / play_rate
-        play_cmd = ["timeout", "--preserve-status", str(duration), *play_cmd]
+        # The player's own bound, in bag seconds. The former `timeout <duration / rate>` wrapper
+        # was unreliable: 2026-12-04, of 5 runs 2 played the whole bag and 2 ended NoData.
+        play_cmd.extend(["--playback-duration", str(duration)])
     return play_cmd
 
 

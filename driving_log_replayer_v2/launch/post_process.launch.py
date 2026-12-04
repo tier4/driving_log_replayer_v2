@@ -94,12 +94,27 @@ def localization(conf: dict[str, str]) -> ProcessInfo:
     )
 
 
+def last_result_success(result_jsonl: Path) -> bool:
+    """Return Result.Success of the last line of result.jsonl (False if it cannot be read)."""
+    import json
+
+    try:
+        last = result_jsonl.read_text().strip().splitlines()[-1]
+        return bool(json.loads(last)["Result"]["Success"])
+    except (OSError, IndexError, KeyError, ValueError):
+        return False
+
+
 def perception() -> ProcessInfo:
     def _run_perception_and_replace_rosbag(context: LaunchContext) -> list:
         conf = context.launch_configurations
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
+        # evaluation_only_on_success: always write the small copy; once the verdict is known,
+        # a passed case keeps only the small copy, a failed one keeps the full replay bag for
+        # review (and the small copy, with the evaluation topics, in the result archive).
+        on_success = conf["result_bag_mode"] == "evaluation_only_on_success"
         evaluate_perception(
             conf["scenario_path"],
             conf["result_bag_path"],
@@ -117,13 +132,17 @@ def perception() -> ProcessInfo:
             conf["enable_analysis"],
             conf["analysis_max_distance"],
             conf["analysis_distance_interval"],
-            conf["result_bag_mode"],
+            "evaluation_only" if on_success else conf["result_bag_mode"],
         )
+        copy_path = Path(conf["result_archive_path"]).joinpath("result_bag")
+        if on_success and not last_result_success(absolute_result_jsonl_path):
+            shutil.move(copy_path.as_posix(), copy_path.with_name("result_bag_evaluation").as_posix())
+            return [LogInfo(msg="perception post process finished (failed case: full result bag kept).")]
         shutil.rmtree(
             Path(conf["result_bag_path"]).as_posix(),
         )
         shutil.move(
-            Path(conf["result_archive_path"]).joinpath("result_bag").as_posix(),
+            copy_path.as_posix(),
             Path(conf["result_bag_path"]).as_posix(),
         )
         return [LogInfo(msg="perception post process finished.")]

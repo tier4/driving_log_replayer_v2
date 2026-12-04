@@ -16,7 +16,11 @@ from __future__ import annotations
 
 from collections import deque
 import logging
+import multiprocessing
+import os
 from pathlib import Path
+import sqlite3
+import struct
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -28,6 +32,7 @@ from pyquaternion import Quaternion
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
+from rosbag2_py import MetadataIo
 from rosbag2_py import Reindexer
 from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
@@ -35,6 +40,7 @@ from rosbag2_py import StorageFilter
 from rosbag2_py import StorageOptions
 from rosbag2_py import TopicMetadata
 from rosidl_runtime_py.utilities import get_message
+from std_msgs.msg import Header
 from tf2_ros import Buffer
 from tf2_ros import Duration
 from tf2_ros import TransformException
@@ -52,6 +58,151 @@ UNIT_MAP = {
     "millisecond": 1e-3,
     "second": 1.0,
 }
+
+
+class SqliteBagReader:
+    """
+    Reader of a one-file sqlite3 rosbag, with the interface of SequentialReader used here.
+
+    rosbag2's sqlite3 plugin computes the bag metadata on open with a query that sorts every
+    message row together with the QoS text of its topic; on a result bag of a long case that takes
+    about 8 s, every time the bag is opened. This reader takes the topics from metadata.yaml and
+    reads the messages in the order of the plugin (timestamp, then id). `open_or_none` returns None
+    when the bag is anything else, and the caller uses SequentialReader.
+    """
+
+    _BATCH = 256
+
+    def __init__(self, db_path: str, topics: list[TopicMetadata]) -> None:
+        self._connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        self._topics = topics
+        self._filter: list[str] | None = None
+        self._rows: list = []
+        self._cursor = None
+
+    @classmethod
+    def open_or_none(cls, bag_dir: str) -> SqliteBagReader | None:
+        if os.environ.get("DLR2_SQLITE_READER", "on") == "off":
+            return None
+        try:
+            metadata = MetadataIo().read_metadata(bag_dir)
+        except RuntimeError:
+            return None
+        files = list(metadata.relative_file_paths)
+        if metadata.storage_identifier != "sqlite3" or len(files) != 1:
+            return None
+        db_path = Path(bag_dir, files[0])
+        if not db_path.is_file():
+            return None
+        topics = [t.topic_metadata for t in metadata.topics_with_message_count]
+        reader = cls(str(db_path), topics)
+        db_topics = dict(reader._connection.execute("SELECT name, type FROM topics"))
+        if db_topics != {t.name: t.type for t in topics}:
+            return None  # metadata.yaml does not describe this db (e.g. an unfinished recording)
+        return reader
+
+    def get_all_topics_and_types(self) -> list[TopicMetadata]:
+        return list(self._topics)
+
+    def set_filter(self, storage_filter: StorageFilter) -> None:
+        self._filter = list(storage_filter.topics)
+        self._cursor = None
+        self._rows = []
+
+    def _query(self) -> None:
+        sql = (
+            "SELECT topics.name, messages.data, messages.timestamp FROM messages "
+            "JOIN topics ON messages.topic_id = topics.id"
+        )
+        params: list[str] = []
+        if self._filter:
+            sql += f" WHERE topics.name IN ({','.join('?' * len(self._filter))})"
+            params = self._filter
+        sql += " ORDER BY messages.timestamp, messages.id"
+        self._cursor = self._connection.execute(sql, params)
+
+    def has_next(self) -> bool:
+        if self._cursor is None:
+            self._query()
+        if not self._rows:
+            self._rows = self._cursor.fetchmany(self._BATCH)
+            self._rows.reverse()
+        return bool(self._rows)
+
+    def read_next(self) -> tuple[str, bytes, int]:
+        if not self.has_next():
+            err_msg = "no more messages"
+            raise RuntimeError(err_msg)
+        return self._rows.pop()
+
+
+def open_bag_reader(
+    storage_options: StorageOptions, converter_options: ConverterOptions
+) -> SqliteBagReader | SequentialReader:
+    """Open a SqliteBagReader when possible, otherwise rosbag2's SequentialReader."""
+    reader = SqliteBagReader.open_or_none(storage_options.uri)
+    if reader is None:
+        reader = SequentialReader()
+        reader.open(storage_options, converter_options)
+    return reader
+
+
+class LazyMessage:
+    """
+    A message read from the rosbag but not deserialized yet (parallel scoring only).
+
+    `header` is read from the CDR bytes directly; `deserialize()` gives the full message and is
+    called in the scoring workers. `footprint_error` is the result of the footprint check of the
+    objects, computed beforehand by the parallel pre-pass (see RosBagManager.check_lazy_topics).
+    """
+
+    __slots__ = ("data", "footprint_error", "header", "msg_type")
+
+    def __init__(self, data: bytes, msg_type: type, header: Header) -> None:
+        self.data = data
+        self.msg_type = msg_type
+        self.header = header
+        self.footprint_error: str | None = None
+
+    def deserialize(self) -> Any:
+        return deserialize_message(self.data, self.msg_type)
+
+
+def header_from_cdr(data: bytes) -> Header | None:
+    """
+    Read std_msgs/Header from the start of a CDR (little endian) message whose first field is it.
+
+    Returns None for any other encoding, so the caller deserializes the whole message instead.
+    """
+    if len(data) < 16 or data[0:4] != b"\x00\x01\x00\x00":  # noqa: PLR2004 - CDR_LE header
+        return None
+    sec, nanosec, length = struct.unpack_from("<iII", data, 4)
+    if length == 0 or 16 + length > len(data) or data[16 + length - 1] != 0:
+        return None
+    return Header(
+        stamp=Time(sec=sec, nanosec=nanosec),
+        frame_id=data[16 : 16 + length - 1].decode(),
+    )
+
+
+def _footprint_prepass_worker(args: tuple) -> dict:
+    """Deserialize every n-th message of the lazy topics and run the footprint check."""
+    storage_options_args, topics, types, worker, workers, check = args
+    reader = open_bag_reader(StorageOptions(*storage_options_args), ConverterOptions("cdr", "cdr"))
+    reader.set_filter(StorageFilter(topics=sorted(topics)))
+    counts: dict[str, int] = dict.fromkeys(topics, 0)
+    errors = {}
+    i = 0
+    while reader.has_next():
+        topic_name, data, _ = reader.read_next()
+        index = counts[topic_name]
+        counts[topic_name] = index + 1
+        if i % workers == worker:
+            error = check(deserialize_message(data, get_message(types[topic_name])).objects)
+            if error is not None:
+                errors[(topic_name, index)] = error
+        i += 1
+    return errors
 
 
 class RosBagManager:
@@ -131,8 +282,10 @@ class RosBagManager:
 
         # rosbag reader
         storage_options = self._get_storage_options(bag_dir, "")  # Automatically detect storage id
-        self._reader = SequentialReader()
-        self._reader.open(storage_options, converter_options)
+        self._reader_storage = (storage_options.uri, storage_options.storage_id)
+        self._lazy_topics: frozenset[str] = frozenset()
+        self._lazy_errors: dict[tuple[str, int], str] = {}
+        self._reader = open_bag_reader(storage_options, converter_options)
         if not self._copy_all_topics:
             # do not even read the unused messages from the storage
             self._reader.set_filter(StorageFilter(topics=sorted(self._used_topics)))
@@ -213,7 +366,30 @@ class RosBagManager:
         err_msg = "_last_subscribed_timestamp_nanosec is not set."
         raise AttributeError(err_msg)
 
-    def read_messages(self, *, allow_future_tf: bool = True) -> Generator[str, Any, int]:  # noqa: C901, PLR0912
+    def topic_type(self, topic_name: str) -> str | None:
+        return self._topic_name2type.get(topic_name)
+
+    def check_lazy_topics(self, topics: list[str], check: Any, workers: int) -> None:
+        """
+        Read these evaluation topics as LazyMessage, after `check(msg.objects)` ran in workers.
+
+        The check runs in a forked pool on every message of the topics now, before the messages
+        are read for evaluation; read_messages then puts its result on each LazyMessage.
+        """
+        topics = [t for t in topics if t in self._topic_name2type]
+        if not topics:
+            return
+        storage_options_args = self._reader_storage
+        jobs = [
+            (storage_options_args, topics, self._topic_name2type, k, workers, check)
+            for k in range(workers)
+        ]
+        with multiprocessing.get_context("fork").Pool(workers) as pool:
+            for errors in pool.map(_footprint_prepass_worker, jobs):
+                self._lazy_errors.update(errors)
+        self._lazy_topics = frozenset(topics)
+
+    def read_messages(self, *, allow_future_tf: bool = True) -> Generator[str, Any, int]:  # noqa: C901, PLR0912, PLR0915
         """
         Read messages from the rosbag.
 
@@ -236,6 +412,7 @@ class RosBagManager:
 
         """
         pending = deque()
+        lazy_counts: dict[str, int] = {}
         subscribed_timestamp_nanosec = 0
         while self._reader.has_next():
             topic_name, msg_bytes, subscribed_timestamp_nanosec = self._reader.read_next()
@@ -247,7 +424,20 @@ class RosBagManager:
                 #       They change neither the tf buffer nor the pending queue, so the check of
                 #       the pending queue below has the same result as in the previous iteration.
                 continue
-            msg = deserialize_message(msg_bytes, get_message(self._topic_name2type[topic_name]))
+            msg = None
+            if topic_name in self._lazy_topics:
+                header = header_from_cdr(msg_bytes)
+                if header is not None:
+                    index = lazy_counts.get(topic_name, 0)
+                    lazy_counts[topic_name] = index + 1
+                    msg = LazyMessage(
+                        msg_bytes, get_message(self._topic_name2type[topic_name]), header
+                    )
+                    msg.footprint_error = self._lazy_errors.get((topic_name, index))
+                else:
+                    lazy_counts[topic_name] = lazy_counts.get(topic_name, 0) + 1
+            if msg is None:
+                msg = deserialize_message(msg_bytes, get_message(self._topic_name2type[topic_name]))
 
             # store for transform lookup
             if topic_name == self.TF_STATIC:
@@ -365,6 +555,13 @@ class RosBagManager:
             raise TypeError(err_msg)
         msg_bytes = serialize_message(msg)
         self._writer.write(topic_name, msg_bytes, subscribed_timestamp_nanosec)
+
+    def write_serialized_results(
+        self, topic_name: str, msg_bytes: bytes, subscribed_timestamp: Time
+    ) -> None:
+        """Write an already serialized message (e.g. serialized by a scoring worker)."""
+        stamp = subscribed_timestamp.sec * pow(10, 9) + subscribed_timestamp.nanosec
+        self._writer.write(topic_name, msg_bytes, stamp)
 
     def close_writer(self) -> None:
         """Close the rosbag writer."""
