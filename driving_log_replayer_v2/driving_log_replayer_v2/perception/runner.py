@@ -32,6 +32,7 @@ from autoware_perception_msgs.msg import PredictedObjects
 from autoware_perception_msgs.msg import TrackedObjects
 from perception_eval.common.object import DynamicObject
 from rclpy.serialization import serialize_message
+import simplejson
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
@@ -208,6 +209,20 @@ class PickledFrameResult:
 _WORKER_PROFILE: list = []
 
 
+def _encode_objects(computed: tuple) -> tuple:
+    """
+    Worker: encode the objects description of one criterion result to JSON here.
+
+    The descriptions are most of each result.jsonl line (~65 kB per criterion); as RawJSON the
+    parent's `json.dumps(..., ignore_nan=True)` copies the text as it is, and the line is the
+    same as encoding the list there.
+    """
+    result, scores, info, objects = computed
+    if objects is None:
+        return computed
+    return result, scores, info, simplejson.RawJSON(simplejson.dumps(objects, ignore_nan=True))
+
+
 def _compute_frame_all(index: int) -> tuple:
     """Worker: one deferred frame (matching, evaluation, and criteria/markers when written)."""
     profile_dir = os.environ.get("DLR2_SCORE_PROFILE_WORKERS")
@@ -247,7 +262,7 @@ def _compute_frame_all_impl(index: int) -> tuple:
     if header is not None:
         marker_ground_truth, marker_results = convert_to_ros_msg(frame, header)
         extra = (
-            perc_result.compute(frame),
+            [_encode_objects(computed) for computed in perc_result.compute(frame)],
             serialize_message(marker_ground_truth),
             serialize_message(marker_results),
         )
@@ -267,7 +282,7 @@ def _compute_criteria(index: int) -> tuple:
     frame = frames[index]
     marker_ground_truth, marker_results = convert_to_ros_msg(frame, headers[index])
     return (
-        perc_result.compute(frame),
+        [_encode_objects(computed) for computed in perc_result.compute(frame)],
         serialize_message(marker_ground_truth),
         serialize_message(marker_results),
     )
