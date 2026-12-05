@@ -327,7 +327,7 @@ def launch_speculative_scorer(conf: dict) -> list:
     if (
         conf.get("score_speculative", "false") != "true"
         or conf["use_case"] != "perception"
-        or conf["storage"] != "sqlite3"
+        or conf["storage"] not in ("sqlite3", "mcap")
     ):
         return []
     cmd = [

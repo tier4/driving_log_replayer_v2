@@ -29,6 +29,7 @@ import argparse
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import tempfile
 import time
 
@@ -41,6 +42,7 @@ from driving_log_replayer_v2.launch.perception import EVALUATION_TRACKING_TOPIC_
 from driving_log_replayer_v2.perception import runner as perception_runner
 from driving_log_replayer_v2.perception import score_cache
 import driving_log_replayer_v2.perception.evaluator as perception_evaluator
+from driving_log_replayer_v2.perception.mcap_tail import McapTail
 import driving_log_replayer_v2.perception_eval_conversions as eval_conversions
 from driving_log_replayer_v2.post_process import runner as post_process_runner
 from driving_log_replayer_v2.post_process.ros2_utils import header_from_cdr
@@ -69,19 +71,76 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
 
 
-def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912
+class _SqliteSource:
+    """New objects messages of a sqlite3 bag being recorded (lock-free reads, see _connect)."""
+
+    def __init__(self, path: Path, topics: list[str]) -> None:
+        self._path = path
+        self._topics = topics
+        self._last_id = 0
+
+    def poll(self) -> list[tuple[str, str, int, bytes]]:
+        connection = None
+        try:
+            connection = _connect(self._path)  # again for every poll: immutable connections cache
+            types = dict(connection.execute("SELECT name, type FROM topics"))
+            wanted = [t for t in self._topics if types.get(t) in perception_runner._LAZY_TYPES]  # noqa: SLF001
+            if not wanted:
+                return []
+            placeholders = ",".join("?" * len(wanted))  # values are bound, not formatted
+            query = (
+                "SELECT messages.id, topics.name, messages.timestamp, messages.data FROM messages "  # noqa: S608 - only "?" placeholders are inserted
+                "JOIN topics ON messages.topic_id = topics.id "
+                "WHERE messages.id > ? AND topics.name IN (" + placeholders + ") "
+                "ORDER BY messages.id LIMIT 200"
+            )
+            rows = connection.execute(query, [self._last_id, *wanted]).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            if connection is not None:
+                connection.close()
+        if rows:
+            self._last_id = rows[-1][0]
+        return [(topic, types[topic], stamp, data) for _, topic, stamp, data in rows]
+
+
+class _McapSource:
+    """New objects messages of an MCAP bag being recorded."""
+
+    def __init__(self, path: Path, topics: list[str]) -> None:
+        self._tail = McapTail(path)
+        self._topics = set(topics)
+
+    def poll(self) -> list[tuple[str, str, int, bytes]]:
+        try:
+            messages = self._tail.read_new()
+        except (OSError, ValueError, struct.error):
+            return []
+        return [
+            m
+            for m in messages
+            if m[0] in self._topics and m[1] in perception_runner._LAZY_TYPES  # noqa: SLF001
+        ]
+
+
+def _find_bag_file(bag_dir: Path, wait: float) -> Path | None:
+    deadline = time.monotonic() + wait
+    while True:
+        found = sorted([*bag_dir.glob("*.db3"), *bag_dir.glob("*.mcap")]) if bag_dir.is_dir() else []
+        if found:
+            return found[0]
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(1.0)
+
+
+def run(args: argparse.Namespace) -> None:
     bag_dir = Path(args.result_bag_dir)
     cache_dir = Path(args.cache_dir)
-    deadline = time.monotonic() + args.wait_for_bag
-    db_path = None
-    while db_path is None:
-        found = sorted(bag_dir.glob("*.db3")) if bag_dir.is_dir() else []
-        if found:
-            db_path = found[0]
-        elif time.monotonic() > deadline:
-            return
-        else:
-            time.sleep(1.0)
+    bag_file = _find_bag_file(bag_dir, args.wait_for_bag)
+    if bag_file is None:
+        return
 
     scratch = Path(tempfile.mkdtemp(prefix="dlr2_speculative_"))
     (scratch / "result_archive").mkdir()
@@ -113,40 +172,21 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912
         for use_case in runner._use_cases.values()  # noqa: SLF001
         for topic in use_case.evaluation_manager.get_evaluation_topics()
     ]
-    last_id = 0
+    source = (
+        _McapSource(bag_file, topics) if bag_file.suffix == ".mcap" else _SqliteSource(bag_file, topics)
+    )
     idle_since = time.monotonic()
     while True:
-        connection = None
-        try:
-            connection = _connect(db_path)  # again for every poll: immutable connections cache
-            types = dict(connection.execute("SELECT name, type FROM topics"))
-            wanted = [t for t in topics if types.get(t) in perception_runner._LAZY_TYPES]  # noqa: SLF001
-            rows = []
-            if wanted:
-                placeholders = ",".join("?" * len(wanted))  # values are bound, not formatted
-                query = (
-                    "SELECT messages.id, topics.name, messages.timestamp, messages.data FROM messages "  # noqa: S608 - only "?" placeholders are inserted
-                    "JOIN topics ON messages.topic_id = topics.id "
-                    "WHERE messages.id > ? AND topics.name IN (" + placeholders + ") "
-                    "ORDER BY messages.id LIMIT 200"
-                )
-                rows = connection.execute(query, [last_id, *wanted]).fetchall()
-        except sqlite3.Error:
-            time.sleep(1.0)
-            continue
-        finally:
-            if connection is not None:
-                connection.close()
-        if not rows:
+        messages = source.poll()
+        if not messages:
             if time.monotonic() - idle_since > args.idle_exit:
                 return
             time.sleep(0.5)
             continue
         idle_since = time.monotonic()
-        for row_id, topic, stamp, data in rows:
-            last_id = row_id
+        for topic, type_name, stamp, data in messages:
             try:
-                _score_one(runner, cache_dir, topic, types[topic], stamp, data)
+                _score_one(runner, cache_dir, topic, type_name, stamp, data)
             except Exception:  # noqa: BLE001 - a torn read; the post process computes the frame
                 perception_evaluator.DEFERRED_FRAMES.clear()
 

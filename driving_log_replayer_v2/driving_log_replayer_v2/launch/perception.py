@@ -123,7 +123,7 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
     DeclareLaunchArgument(
         "score_speculative",
         default_value="false",
-        description="Score the frames while the result bag is recorded (low priority, sqlite3 only); the post process then reuses those results. The result is the same either way.",
+        description="Score the frames while the result bag is recorded (low priority, sqlite3 or mcap); the post process then reuses those results. The result is the same either way.",
     ),
     DeclareLaunchArgument(
         "score_workers",
