@@ -228,6 +228,14 @@ def launch_bag_player(
     remap_list.extend(user_defined_remap(conf))
     if len(remap_list) != 1:
         play_cmd.extend(remap_list)
+    if conf.get("player_control", "none") == "gated":
+        # Completion-gated playback: one camera cycle at a time (scripts/gated_player.py).
+        controller = (
+            Path(get_package_prefix("driving_log_replayer_v2"))
+            .joinpath("lib", "driving_log_replayer_v2", "gated_player.py")
+            .as_posix()
+        )
+        play_cmd = ["python3", controller, "--cameras", conf.get("camera_ids", "0,1,2,3,4,5"), "--", *play_cmd]
     if conf.get("player_control", "none") == "stepped":
         # The controller starts the player paused and drives it through its pause/resume
         # services, so playback never runs ahead of the done topic by more than the tolerance.

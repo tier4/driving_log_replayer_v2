@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 TIER IV.inc
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Completion-gated playback: release the bag one camera cycle at a time.
+
+The player is started paused. The controller indexes the (sqlite3) input bag in the player's
+order and, per cycle of the gated cameras, bursts exactly the messages up to and including that
+cycle's images. It then waits until every detector has finished the cycle:
+  - YOLOX: /perception/object_recognition/detection/rois<k> with the image's own stamp (exact),
+  - StreamPETR: its objects stamp at or after the cycle (short timeout: it skips some cycles),
+  - PTv3: its objects stamp at or after the newest concatenated cloud.
+So no detector ever has to drop an input because the next one arrived while it was busy, and the
+playback runs as fast as the slowest detector instead of at a fixed rate.
+
+Usage: gated_player.py [options] -- ros2 bag play <bag> ... (the play command of the launch)
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+CAMERA_TOPIC = "/sensing/camera/camera{}/image_raw/compressed"
+ROIS_TOPIC = "/perception/object_recognition/detection/rois{}"
+STREAMPETR_TOPIC = "/perception/object_recognition/detection/streampetr/objects"
+PTV3_TOPIC = "/perception/object_recognition/detection/ptv3/objects"
+CONCAT_TOPIC = "/sensing/lidar/concatenated/pointcloud"
+
+
+def log(msg: str) -> None:
+    print(f"[gated_player] {msg}", flush=True)  # noqa: T201
+
+
+def header_stamp(data: bytes) -> int | None:
+    if len(data) < 12 or data[0:2] != b"\x00\x01":
+        return None
+    sec, nanosec = struct.unpack_from("<iI", data, 4)
+    return sec * 1_000_000_000 + nanosec
+
+
+def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int]]]:
+    """
+    [(messages to burst, {camera: image stamp})]: one segment per group of messages with the same
+    recording timestamp that contains gated camera images (the vehicle records a camera cycle in
+    one go, and the normal player publishes such a group back to back). Bag order.
+    """
+    files = sorted(glob.glob(os.path.join(bag, "*.db3"))) if os.path.isdir(bag) else [bag]
+    if len(files) != 1 or not files[0].endswith(".db3"):
+        msg = f"gated playback needs a one-file sqlite3 bag: {bag}"
+        raise ValueError(msg)
+    c = sqlite3.connect(f"file:{files[0]}?mode=ro&immutable=1", uri=True)
+    camera_ids = {
+        topic_id: k
+        for k in cameras
+        for (topic_id,) in c.execute("SELECT id FROM topics WHERE name = ?", (CAMERA_TOPIC.format(k),))
+    }
+    plan: list[tuple[int, dict[int, int]]] = []
+    count, group, group_ts = 0, {}, None
+    for topic_id, ts, prefix in c.execute(
+        "SELECT topic_id, timestamp, substr(data, 1, 16) FROM messages ORDER BY timestamp, id"
+    ):
+        if ts != group_ts and group:  # the previous timestamp group had camera images: gate here
+            plan.append((count, group))
+            count, group = 0, {}
+        group_ts = ts
+        count += 1
+        k = camera_ids.get(topic_id)
+        if k is not None:
+            stamp = header_stamp(bytes(prefix))
+            if stamp is not None:
+                group[k] = stamp
+    plan.append((count, group))
+    return plan
+
+
+class GatedPlayer:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.cv = threading.Condition()
+        self.rois: dict[int, set[int]] = {k: set() for k in args.cameras}
+        self.streampetr = self.ptv3 = self.concat = -1
+        self.stop = False
+        cmd = list(args.play_cmd)
+        for flag in ("--start-paused", "--disable-keyboard-controls"):
+            if flag not in cmd:
+                cmd.append(flag)
+        log("spawning: " + " ".join(cmd))
+        self.child = subprocess.Popen(cmd, start_new_session=True)
+        self.bag = cmd[cmd.index("play") + 1]
+
+    # callbacks (raw messages; only the header stamp is read)
+    def _on_rois(self, k: int, data: bytes) -> None:
+        stamp = header_stamp(bytes(data))
+        with self.cv:
+            if stamp is not None:
+                self.rois[k].add(stamp)
+            self.cv.notify_all()
+
+    def _on_latest(self, attr: str, data: bytes) -> None:
+        stamp = header_stamp(bytes(data))
+        with self.cv:
+            if stamp is not None and stamp > getattr(self, attr):
+                setattr(self, attr, stamp)
+            self.cv.notify_all()
+
+    def alive(self) -> bool:
+        return not self.stop and self.child.poll() is None
+
+    def wait(self, pred, timeout: float) -> bool:  # noqa: ANN001
+        end = time.monotonic() + timeout
+        with self.cv:
+            while not pred():
+                remaining = end - time.monotonic()
+                if remaining <= 0 or not self.alive():
+                    return False
+                self.cv.wait(min(remaining, 0.02))
+            return True
+
+    def setup(self) -> str:
+        import rclpy  # noqa: PLC0415
+        from rclpy.executors import MultiThreadedExecutor  # noqa: PLC0415
+        from rclpy.parameter import Parameter  # noqa: PLC0415
+        from rclpy.qos import qos_profile_sensor_data  # noqa: PLC0415
+        from rclpy.signals import SignalHandlerOptions  # noqa: PLC0415
+        from rosbag2_interfaces.srv import Burst  # noqa: PLC0415
+        from rosidl_runtime_py.utilities import get_message  # noqa: PLC0415
+
+        rclpy.init(args=[sys.argv[0]], signal_handler_options=SignalHandlerOptions.NO)
+        self.node = rclpy.create_node(
+            "gated_player_controller",
+            parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, False)],
+        )
+        self.Burst = Burst
+        self.cli_burst = self.node.create_client(Burst, self.args.player_node + "/burst")
+        objects = get_message("autoware_perception_msgs/msg/DetectedObjects")
+        rois = get_message("tier4_perception_msgs/msg/DetectedObjectsWithFeature")
+        cloud = get_message("sensor_msgs/msg/PointCloud2")
+        for k in self.args.cameras:
+            self.node.create_subscription(
+                rois, ROIS_TOPIC.format(k), lambda d, k=k: self._on_rois(k, d), 50, raw=True
+            )
+        self.node.create_subscription(
+            objects, STREAMPETR_TOPIC, lambda d: self._on_latest("streampetr", d), 50, raw=True
+        )
+        self.node.create_subscription(objects, PTV3_TOPIC, lambda d: self._on_latest("ptv3", d), 50, raw=True)
+        self.node.create_subscription(
+            cloud, CONCAT_TOPIC, lambda d: self._on_latest("concat", d), qos_profile_sensor_data, raw=True
+        )
+        executor = MultiThreadedExecutor(num_threads=2)
+        executor.add_node(self.node)
+        threading.Thread(target=executor.spin, daemon=True).start()
+        deadline = time.monotonic() + self.args.ready_timeout
+        while not self.cli_burst.wait_for_service(timeout_sec=0.2):
+            if not self.alive() or time.monotonic() > deadline:
+                return "burst service not available"
+        return ""
+
+    def burst(self, n: int) -> int:
+        done = 0
+        while done < n and self.alive():
+            future = self.cli_burst.call_async(self.Burst.Request(num_messages=n - done))
+            end = time.monotonic() + 60.0
+            while not future.done():
+                if not self.alive() or time.monotonic() > end:
+                    return done
+                time.sleep(0.001)
+            got = future.result().actually_burst
+            if got == 0:
+                break
+            done += got
+        return done
+
+    def run(self) -> None:
+        """
+        Burst the bag group by group (a group = messages with one recording timestamp that
+        contain camera images, plus everything before it). Before a group goes out, wait only for
+        the detectors it feeds that are still busy with their previous input:
+          - YOLOX k must have published the previous image of camera k (exact stamp),
+          - StreamPETR the previous anchor image, before any camera image (it drops updates
+            that arrive during its inference),
+          - PTv3 the newest concatenated cloud (short timeout: it skips some clouds by design).
+        So no detector gets a new input while it is busy, but they keep working in parallel.
+        """
+        a = self.args
+        plan = build_plan(self.bag, a.cameras)
+        log(f"plan: {len(plan)} camera groups over {sum(n for n, _ in plan)} messages")
+        t0 = time.monotonic()
+        stats = {"groups": 0, "rois_waits": 0, "rois_timeouts": 0, "petr_waits": 0,
+                 "petr_timeouts": 0, "ptv3_waits": 0, "ptv3_timeouts": 0}
+        last_image: dict[int, int] = {}
+        last_anchor = -1
+        for n, group in plan:
+            if not self.alive():
+                break
+            for k in group:
+                prev = last_image.get(k)
+                if prev is not None and prev not in self.rois[k]:
+                    stats["rois_waits"] += 1
+                    if not self.wait(lambda k=k, prev=prev: prev in self.rois[k], a.rois_timeout):
+                        stats["rois_timeouts"] += 1
+            # StreamPETR loses image updates that arrive during its inference: no camera image at
+            # all goes out until it has finished the last anchor image.
+            if last_anchor >= 0 and group and self.streampetr < last_anchor:
+                stats["petr_waits"] += 1
+                if not self.wait(lambda f=last_anchor: self.streampetr >= f, a.petr_timeout):
+                    stats["petr_timeouts"] += 1
+            if self.ptv3 < self.concat:
+                stats["ptv3_waits"] += 1
+                if not self.wait(lambda: self.ptv3 >= self.concat, a.ptv3_timeout):
+                    stats["ptv3_timeouts"] += 1
+            if self.burst(n) < n:
+                log("WARNING: the player burst fewer messages than planned; stop gating")
+                break
+            stats["groups"] += 1
+            last_image.update(group)
+            anchors = [group[k] for k in a.petr_anchors if k in group]
+            if anchors:
+                last_anchor = min(anchors)
+            if stats["groups"] % a.log_every == 0:
+                log(f"{stats} wall={time.monotonic() - t0:.1f}s")
+        log(f"done: {stats} wall={time.monotonic() - t0:.1f}s")
+        self.burst(10**9)  # anything after the last image
+
+    def terminate_child(self) -> None:
+        if self.child.poll() is None:
+            os.killpg(self.child.pid, signal.SIGINT)
+            try:
+                self.child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.child.pid, signal.SIGKILL)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if "--" not in argv:
+        sys.exit("usage: gated_player.py [options] -- <play command>")
+    split = argv.index("--")
+    p = argparse.ArgumentParser()
+    p.add_argument("--cameras", default="0,1,2,3,4,5")
+    p.add_argument("--rois-timeout", type=float, default=3.0)
+    p.add_argument("--petr-timeout", type=float, default=0.3)
+    p.add_argument("--petr-anchors", default="4", help="StreamPETR anchor camera (it runs on its arrival)")
+    p.add_argument("--spacing", type=float, default=0.004, help="wall seconds between images")
+    p.add_argument("--ptv3-timeout", type=float, default=0.2)
+    p.add_argument("--ready-timeout", type=float, default=60.0)
+    p.add_argument("--player-node", default="/rosbag2_player")
+    p.add_argument("--log-every", type=int, default=200)
+    args = p.parse_args(argv[:split])
+    args.play_cmd = argv[split + 1 :]
+    args.cameras = [int(k) for k in args.cameras.split(",") if k.strip()]
+    args.petr_anchors = [int(k) for k in args.petr_anchors.split(",") if k.strip()]
+    player = GatedPlayer(args)
+
+    def on_signal(_signum: int, _frame: object) -> None:
+        player.stop = True
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    try:
+        error = player.setup()
+        if error:
+            log(f"ERROR: {error}; playing without gating")
+            player.burst(10**9)
+        else:
+            player.run()
+        # the player normally exits at the end of the bag; do not wait for ever if it stays paused
+        end = time.monotonic() + 15.0
+        while player.alive() and time.monotonic() < end:
+            time.sleep(0.2)
+    finally:
+        player.terminate_child()
+        os._exit(player.child.returncode or 0)
+
+
+if __name__ == "__main__":
+    main()
