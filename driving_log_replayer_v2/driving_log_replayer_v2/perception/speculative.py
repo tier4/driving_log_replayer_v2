@@ -239,7 +239,10 @@ def main() -> None:
     parser.add_argument("--idle-exit", type=float, default=3600.0)
     args = parser.parse_args()
     os.nice(19)
-    run(args)
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        pass  # the simulation launch ends with SIGINT; the cache written so far is complete
 
 
 if __name__ == "__main__":
