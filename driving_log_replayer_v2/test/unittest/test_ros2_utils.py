@@ -18,6 +18,7 @@ from autoware_perception_msgs.msg import DetectedObject
 from autoware_perception_msgs.msg import DetectedObjects
 from builtin_interfaces.msg import Time
 import pytest
+from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
 from rosbag2_py import SequentialReader
@@ -137,8 +138,9 @@ def test_lazy_message() -> None:
     lazy = LazyMessage(serialize_message(msg), DetectedObjects, msg.header)
     assert lazy.header == msg.header
     assert lazy.footprint_error is None
-    # bytes, not messages: existence_probability is float32, the message holds the python float
-    assert serialize_message(lazy.deserialize()) == serialize_message(msg)
+    # compare decoded messages (existence_probability is float32 once serialized; CDR padding
+    # bytes are not defined, so the serialized bytes are not compared)
+    assert lazy.deserialize() == deserialize_message(serialize_message(msg), DetectedObjects)
 
 
 def test_mcap_tail_same_messages_as_sequential_reader(tmp_path: Path) -> None:

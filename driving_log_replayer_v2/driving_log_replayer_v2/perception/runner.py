@@ -18,13 +18,13 @@ import argparse
 from dataclasses import dataclass
 from functools import partial
 import gc
+import logging
 import multiprocessing
 from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
 import pickle
 import sys
-import time
 from typing import Any
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -210,9 +210,6 @@ class PickledFrameResult:
         return (pickle.loads, (self._blob,))
 
 
-_WORKER_PROFILE: list = []
-
-
 def _rebuild_from_state(cls: type, state: dict) -> Any:
     obj = cls.__new__(cls)
     obj.__dict__.update(state)
@@ -263,25 +260,6 @@ def _encode_objects(computed: tuple) -> tuple:
 
 def _compute_frame_all(index: int) -> tuple:
     """Worker: one deferred frame (matching, evaluation, and criteria/markers when written)."""
-    profile_dir = os.environ.get("DLR2_SCORE_PROFILE_WORKERS")
-    if not profile_dir:
-        return _compute_frame_all_impl(index)
-    import cProfile  # noqa: PLC0415 - optional profiling of the workers
-
-    if not _WORKER_PROFILE:
-        _WORKER_PROFILE.extend([cProfile.Profile(), 0])
-    profiler = _WORKER_PROFILE[0]
-    profiler.enable()
-    try:
-        return _compute_frame_all_impl(index)
-    finally:
-        profiler.disable()
-        _WORKER_PROFILE[1] += 1
-        if _WORKER_PROFILE[1] % 20 == 0:
-            profiler.dump_stats(f"{profile_dir}/worker_{os.getpid()}.prof")
-
-
-def _compute_frame_all_impl(index: int) -> tuple:
     pending, need, perc_result, compact = _PARALLEL_FRAMES
     manager, kwargs, _ = pending[index]
     return compute_frame(manager, kwargs, need.get(index), perc_result, compact=compact)
@@ -411,7 +389,6 @@ class PerceptionRunner(Runner):
             return
         self._deferred_writes = []
         perception_evaluator.DEFERRED_FRAMES = []
-        t0 = time.perf_counter()
         if os.environ.get("DLR2_SCORE_LAZY", "on") != "off" and not self.is_planning_factor():
             self._rosbag_manager.check_lazy_topics(
                 [
@@ -423,12 +400,6 @@ class PerceptionRunner(Runner):
                 eval_conversions.find_invalid_footprint,
                 self._score_workers,
             )
-        profile_path = os.environ.get("DLR2_SCORE_PROFILE")
-        if profile_path:
-            import cProfile  # noqa: PLC0415 - optional profiling of the serial read phase
-
-            profiler = cProfile.Profile()
-            profiler.enable()
         try:
             for (
                 topic_name,
@@ -445,25 +416,13 @@ class PerceptionRunner(Runner):
             )
         finally:
             perception_evaluator.DEFERRED_FRAMES = None
-        t1 = time.perf_counter()
-        if profile_path:
-            profiler.disable()
-            profiler.dump_stats(profile_path)
         self._resolve_deferred_frames(pending)
-        t2 = time.perf_counter()
         self._replay_deferred_writes()
-        t3 = time.perf_counter()
         self._evaluate_on_post_process()
         self._close()
         self._merge_results()
         if self._enable_analysis == "true":
             self._analysis()
-        t4 = time.perf_counter()
-        print(  # noqa: T201 - one line of phase timings for the scoring log
-            f"[score-timing] workers={self._score_workers} read={t1 - t0:.1f}s "
-            f"frames={t2 - t1:.1f}s criteria+write={t3 - t2:.1f}s post={t4 - t3:.1f}s",
-            flush=True,
-        )
 
     def _resolve_deferred_frames(self, pending: list) -> None:  # noqa: C901, PLR0912
         """
@@ -504,9 +463,10 @@ class PerceptionRunner(Runner):
         for index, result in zip(todo, computed, strict=True):
             results[index] = result
         if cached:
-            print(  # noqa: T201 - one line for the scoring log
-                f"[score-timing] speculative cache: {len(cached)} of {len(pending)} frames",
-                flush=True,
+            logging.getLogger(__name__).info(
+                "speculative scoring: %d of %d frames taken from the cache",
+                len(cached),
+                len(pending),
             )
         frames: list = []
         self._precomputed_by_index = {}
@@ -905,24 +865,7 @@ class PerceptionRunner(Runner):
             )
 
 
-def evaluate(*args: Any, **kwargs: Any) -> None:
-    """Score a result bag (see `_evaluate`); DLR2_SCORE_PROFILE_ALL=<file> profiles all of it."""
-    profile_path = os.environ.get("DLR2_SCORE_PROFILE_ALL")
-    if not profile_path:
-        _evaluate(*args, **kwargs)
-        return
-    import cProfile  # noqa: PLC0415 - optional profiling
-
-    profiler = cProfile.Profile()
-    profiler.enable()
-    try:
-        _evaluate(*args, **kwargs)
-    finally:
-        profiler.disable()
-        profiler.dump_stats(profile_path)
-
-
-def _evaluate(
+def evaluate(
     scenario_path: str,
     rosbag_dir_path: str,
     t4_dataset_path: str,
