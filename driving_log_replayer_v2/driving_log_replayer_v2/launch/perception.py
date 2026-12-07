@@ -115,4 +115,14 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
         default_value="150",
         description="Distance interval for analysis.",
     ),
+    DeclareLaunchArgument(
+        "play_until_last_gt",
+        default_value="false",
+        description="Stop the playback at the last annotated frame plus play_until_last_gt_margin (bag seconds): the rest of the bag is not evaluated.",
+    ),
+    DeclareLaunchArgument(
+        "play_until_last_gt_margin",
+        default_value="1.0",
+        description="Bag seconds played after the last annotated frame when play_until_last_gt is true.",
+    ),
 ]
