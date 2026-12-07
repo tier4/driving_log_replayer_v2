@@ -22,6 +22,7 @@ cycle's images. It then waits until every detector has finished the cycle:
   - YOLOX: /perception/object_recognition/detection/rois<k> with the image's own stamp (exact),
   - StreamPETR: its objects stamp at or after the cycle (short timeout: it skips some cycles),
   - PTv3: its objects stamp at or after the newest concatenated cloud.
+  A timed-out input is not waited for again (PTv3 answers no cloud before its first output).
 So no detector ever has to drop an input because the next one arrived while it was busy, and the
 playback runs as fast as the slowest detector instead of at a fixed rate.
 
@@ -104,6 +105,7 @@ class GatedPlayer:
         self.cv = threading.Condition()
         self.rois: dict[int, set[int]] = {k: set() for k in args.cameras}
         self.streampetr = self.ptv3 = self.concat = -1
+        self.arrivals: dict[str, dict[int, float]] = {"ptv3": {}, "concat": {}}  # stamp -> first wall time
         self.stop = False
         cmd = list(args.play_cmd)
         # Bursting with a fixed-rate /clock makes sim time jump a whole group at once, and timers
@@ -131,6 +133,8 @@ class GatedPlayer:
     def _on_latest(self, attr: str, data: bytes) -> None:
         stamp = header_stamp(bytes(data))
         with self.cv:
+            if stamp is not None and attr in self.arrivals:
+                self.arrivals[attr].setdefault(stamp, time.monotonic())
             if stamp is not None and stamp > getattr(self, attr):
                 setattr(self, attr, stamp)
             self.cv.notify_all()
@@ -222,6 +226,10 @@ class GatedPlayer:
         last_image: dict[int, int] = {}
         last_anchor = -1
         last_petr_release = 0.0
+        # A detector that does not answer an input within its timeout (PTv3 before its first output,
+        # a StreamPETR cycle it skipped) is not waited for again for the same input: otherwise
+        # every following group waits the full timeout until the next input comes.
+        petr_given_up = ptv3_given_up = None
         for n, group in plan:
             if not self.alive():
                 break
@@ -240,14 +248,23 @@ class GatedPlayer:
                 if a.petr_gate == "all"
                 else any(k in group for k in a.petr_anchors)
             )
-            if a.petr_gate != "none" and last_anchor >= 0 and feeds_petr and self.streampetr < last_anchor:
+            if (
+                a.petr_gate != "none"
+                and last_anchor >= 0
+                and feeds_petr
+                and self.streampetr < last_anchor
+                and last_anchor != petr_given_up
+            ):
                 stats["petr_waits"] += 1
                 if not self.wait(lambda f=last_anchor: self.streampetr >= f, a.petr_timeout):
                     stats["petr_timeouts"] += 1
-            if self.ptv3 < self.concat:
+                    petr_given_up = last_anchor
+            target = self.concat
+            if self.ptv3 < target and target != ptv3_given_up:
                 stats["ptv3_waits"] += 1
-                if not self.wait(lambda: self.ptv3 >= self.concat, a.ptv3_timeout):
+                if not self.wait(lambda t=target: self.ptv3 >= t, a.ptv3_timeout):
                     stats["ptv3_timeouts"] += 1
+                    ptv3_given_up = target
             # StreamPETR stores the other cameras' images in callbacks of the same thread as the
             # anchor's inference: give it time to store them before the anchor arrives (normal
             # playback has the recorded spacing between them).
@@ -268,7 +285,25 @@ class GatedPlayer:
             if stats["groups"] % a.log_every == 0:
                 log(f"{stats} wall={time.monotonic() - t0:.1f}s")
         log(f"done: {stats} wall={time.monotonic() - t0:.1f}s")
+        self.trace_summary()
         self.burst(10**9)  # anything after the last image
+
+    def trace_summary(self) -> None:
+        """How PTv3 answers the concatenated clouds: same stamp or not, and how late (wall time)."""
+        time.sleep(2.0)
+        with self.cv:
+            concat, ptv3 = dict(self.arrivals["concat"]), dict(self.arrivals["ptv3"])
+        same = sorted(s for s in concat if s in ptv3)
+        lat = sorted((ptv3[s] - concat[s]) * 1000 for s in same)
+        def pct(q):
+            return lat[min(len(lat) - 1, int(q * (len(lat) - 1)))] if lat else float("nan")
+        missing = sorted(s for s in concat if s not in ptv3)
+        log(f"ptv3 trace: concat={len(concat)} ptv3={len(ptv3)} same_stamp={len(same)} "
+            f"ptv3_not_in_concat={len(set(ptv3) - set(concat))} missing={len(missing)} "
+            f"latency_ms p10={pct(0.1):.0f} p50={pct(0.5):.0f} p90={pct(0.9):.0f} p99={pct(0.99):.0f} max={pct(1):.0f} "
+            f"over_200ms={sum(x > 200 for x in lat)}")
+        if missing:
+            log("ptv3 trace: missing at concat index " + str([sorted(concat).index(s) for s in missing][:40]))
 
     def terminate_child(self) -> None:
         if self.child.poll() is None:
