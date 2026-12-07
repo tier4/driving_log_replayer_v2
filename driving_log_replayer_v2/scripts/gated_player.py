@@ -203,17 +203,20 @@ class GatedPlayer:
         So no detector gets a new input while it is busy, but they keep working in parallel.
         """
         a = self.args
-        plan = build_plan(self.bag, a.cameras)
+        plan = build_plan(self.bag, sorted(set(a.cameras) | set(a.petr_cameras)))
         log(f"plan: {len(plan)} camera groups over {sum(n for n, _ in plan)} messages")
         t0 = time.monotonic()
         stats = {"groups": 0, "rois_waits": 0, "rois_timeouts": 0, "petr_waits": 0,
                  "petr_timeouts": 0, "ptv3_waits": 0, "ptv3_timeouts": 0}
         last_image: dict[int, int] = {}
         last_anchor = -1
+        last_petr_release = 0.0
         for n, group in plan:
             if not self.alive():
                 break
             for k in group:
+                if k not in self.rois:
+                    continue  # a StreamPETR-only camera
                 prev = last_image.get(k)
                 if prev is not None and prev not in self.rois[k]:
                     stats["rois_waits"] += 1
@@ -221,7 +224,12 @@ class GatedPlayer:
                         stats["rois_timeouts"] += 1
             # StreamPETR loses image updates that arrive during its inference: no camera image at
             # all goes out until it has finished the last anchor image.
-            if last_anchor >= 0 and group and self.streampetr < last_anchor:
+            feeds_petr = (
+                any(k in group for k in a.petr_cameras)
+                if a.petr_gate == "all"
+                else any(k in group for k in a.petr_anchors)
+            )
+            if a.petr_gate != "none" and last_anchor >= 0 and feeds_petr and self.streampetr < last_anchor:
                 stats["petr_waits"] += 1
                 if not self.wait(lambda f=last_anchor: self.streampetr >= f, a.petr_timeout):
                     stats["petr_timeouts"] += 1
@@ -229,11 +237,20 @@ class GatedPlayer:
                 stats["ptv3_waits"] += 1
                 if not self.wait(lambda: self.ptv3 >= self.concat, a.ptv3_timeout):
                     stats["ptv3_timeouts"] += 1
+            # StreamPETR stores the other cameras' images in callbacks of the same thread as the
+            # anchor's inference: give it time to store them before the anchor arrives (normal
+            # playback has the recorded spacing between them).
+            if any(k in group for k in a.petr_anchors):
+                gap = a.anchor_gap - (time.monotonic() - last_petr_release)
+                if gap > 0:
+                    time.sleep(gap)
             if self.burst(n) < n:
                 log("WARNING: the player burst fewer messages than planned; stop gating")
                 break
+            if any(k in group for k in a.petr_cameras):
+                last_petr_release = time.monotonic()
             stats["groups"] += 1
-            last_image.update(group)
+            last_image.update({k: v for k, v in group.items() if k in self.rois})
             anchors = [group[k] for k in a.petr_anchors if k in group]
             if anchors:
                 last_anchor = min(anchors)
@@ -259,9 +276,14 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--cameras", default="0,1,2,3,4,5")
     p.add_argument("--rois-timeout", type=float, default=3.0)
-    p.add_argument("--petr-timeout", type=float, default=0.3)
-    p.add_argument("--petr-anchors", default="4", help="StreamPETR anchor camera (it runs on its arrival)")
+    p.add_argument("--petr-timeout", type=float, default=0.5)
+    p.add_argument("--anchor-gap", type=float, default=float(os.environ.get("GATED_ANCHOR_GAP", "0.04")),
+                   help="wall seconds between the last other StreamPETR image and the anchor image")
+    p.add_argument("--petr-cameras", default="8,6,10,7,9", help="StreamPETR input cameras (x2 launch order)")
+    p.add_argument("--petr-anchors", default="8", help="StreamPETR anchor camera: it runs when this image arrives")
     p.add_argument("--spacing", type=float, default=0.004, help="wall seconds between images")
+    p.add_argument("--petr-gate", choices=["all", "anchor", "none"], default=os.environ.get("GATED_PETR_GATE", "all"),
+                   help="hold every camera image (all) or only anchor images (anchor) until StreamPETR finished")
     p.add_argument("--ptv3-timeout", type=float, default=0.2)
     p.add_argument("--ready-timeout", type=float, default=60.0)
     p.add_argument("--player-node", default="/rosbag2_player")
@@ -270,6 +292,7 @@ def main() -> None:
     args.play_cmd = argv[split + 1 :]
     args.cameras = [int(k) for k in args.cameras.split(",") if k.strip()]
     args.petr_anchors = [int(k) for k in args.petr_anchors.split(",") if k.strip()]
+    args.petr_cameras = [int(k) for k in args.petr_cameras.split(",") if k.strip()]
     player = GatedPlayer(args)
 
     def on_signal(_signum: int, _frame: object) -> None:
