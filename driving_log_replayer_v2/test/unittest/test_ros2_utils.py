@@ -139,3 +139,21 @@ def test_lazy_message() -> None:
     assert lazy.footprint_error is None
     # bytes, not messages: existence_probability is float32, the message holds the python float
     assert serialize_message(lazy.deserialize()) == serialize_message(msg)
+
+
+def test_mcap_tail_same_messages_as_sequential_reader(tmp_path: Path) -> None:
+    from driving_log_replayer_v2.perception.mcap_tail import McapTail  # noqa: PLC0415
+
+    bag_dir = tmp_path / "bag"
+    _write_bag(bag_dir, "mcap")
+    mcap_file = next(bag_dir.glob("*.mcap"))
+    expected = SequentialReader()
+    expected.open(
+        StorageOptions(uri=str(bag_dir), storage_id="mcap"), ConverterOptions("cdr", "cdr")
+    )
+    reference = sorted(_stream(expected, None), key=lambda m: (m[2], m[0], m[1]))
+    tail = McapTail(mcap_file)
+    mine = sorted(((t, d, ts) for t, _, ts, d in tail.read_new()), key=lambda m: (m[2], m[0], m[1]))
+    assert tail.finished
+    assert mine == reference
+    assert tail.read_new() == []  # nothing new after the end
