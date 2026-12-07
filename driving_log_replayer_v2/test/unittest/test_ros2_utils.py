@@ -28,6 +28,8 @@ from rosbag2_py import TopicMetadata
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
+from driving_log_replayer_v2.post_process.ros2_utils import header_from_cdr
+from driving_log_replayer_v2.post_process.ros2_utils import LazyMessage
 from driving_log_replayer_v2.post_process.ros2_utils import SqliteBagReader
 
 OBJECTS = "/perception/object_recognition/objects"
@@ -109,3 +111,31 @@ def test_sqlite_bag_reader_can_be_switched_off(
     _write_bag(bag_dir, "sqlite3")
     monkeypatch.setenv("DLR2_SQLITE_READER", "off")
     assert SqliteBagReader.open_or_none(str(bag_dir)) is None
+
+
+@pytest.mark.parametrize(
+    ("sec", "nanosec", "frame_id", "n"),
+    [
+        (1, 2, "map", 0),
+        (-5, 999_999_999, "base_link", 3),
+        (2**31 - 1, 0, "", 1),
+        (0, 7, "a" * 255, 2),
+    ],
+)
+def test_header_from_cdr(sec: int, nanosec: int, frame_id: str, n: int) -> None:
+    msg = _objects(sec, nanosec, frame_id, n)
+    assert header_from_cdr(serialize_message(msg)) == msg.header
+
+
+def test_header_from_cdr_rejects_other_data() -> None:
+    assert header_from_cdr(b"") is None
+    assert header_from_cdr(b"\x00\x00\x00\x00" + bytes(20)) is None  # big endian CDR
+
+
+def test_lazy_message() -> None:
+    msg = _objects(3, 4, "map", 2)
+    lazy = LazyMessage(serialize_message(msg), DetectedObjects, msg.header)
+    assert lazy.header == msg.header
+    assert lazy.footprint_error is None
+    # bytes, not messages: existence_probability is float32, the message holds the python float
+    assert serialize_message(lazy.deserialize()) == serialize_message(msg)

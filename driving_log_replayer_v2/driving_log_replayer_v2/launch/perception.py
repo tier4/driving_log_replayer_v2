@@ -118,6 +118,11 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
     DeclareLaunchArgument(
         "result_bag_mode",
         default_value="full",
-        description="Topics written to the output rosbag in post process. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation.",
+        description="Topics written to the output rosbag in post process. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation. 'evaluation_only_on_success' writes the evaluation_only copy and keeps it as the result bag of a passed case; a failed case keeps the full result bag.",
+    ),
+    DeclareLaunchArgument(
+        "score_workers",
+        default_value="1",
+        description="Processes that score the frames in post process. '1' scores in the launch process; 'auto' uses the CPUs available to the process (at most 16). The result is the same for any value.",
     ),
 ]
