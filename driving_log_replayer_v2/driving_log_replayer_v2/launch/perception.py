@@ -115,4 +115,9 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
         default_value="150",
         description="Distance interval for analysis.",
     ),
+    DeclareLaunchArgument(
+        "result_bag_mode",
+        default_value="full",
+        description="Topics written to the output rosbag in post process. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation.",
+    ),
 ]

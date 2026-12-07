@@ -154,6 +154,7 @@ class Runner(ABC):
         degradation_topic: str,
         ignore_frames: str,
         enable_analysis: str,
+        result_bag_mode: str = RosBagManager.RESULT_BAG_MODE_FULL,
     ) -> None:
         # instance variables
         self._enable_analysis = enable_analysis
@@ -214,6 +215,7 @@ class Runner(ABC):
             storage,
             evaluation_all_topics,
             self._get_external_record_topics(),
+            result_bag_mode,
         )
 
         # set degradation topics

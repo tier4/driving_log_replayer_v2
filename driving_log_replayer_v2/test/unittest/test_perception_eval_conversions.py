@@ -39,6 +39,7 @@ from std_msgs.msg import Header
 from driving_log_replayer_v2.perception_eval_conversions import (
     DYNAMIC_OBJECT_ACCEPTS_EXISTENCE_PROBABILITY,
 )
+from driving_log_replayer_v2.perception_eval_conversions import find_invalid_footprint
 from driving_log_replayer_v2.perception_eval_conversions import footprint_from_ros_msg
 from driving_log_replayer_v2.perception_eval_conversions import list_dynamic_object_from_ros_msg
 from driving_log_replayer_v2.perception_eval_conversions import orientation_from_ros_msg
@@ -180,3 +181,23 @@ def test_list_dynamic_object_from_ros_msg_passes_existence_probability(
 def test_dynamic_object_accepts_existence_probability_matches_perception_eval() -> None:
     expected = "existence_probability" in inspect.signature(DynamicObject.__init__).parameters
     assert DYNAMIC_OBJECT_ACCEPTS_EXISTENCE_PROBABILITY is expected
+
+
+@pytest.mark.parametrize("num_points", [0, 1, 2, 3])
+def test_find_invalid_footprint_agrees_with_list_dynamic_object_from_ros_msg(
+    num_points: int,
+) -> None:
+    """The check without conversion returns the error message exactly when the conversion does."""
+    evaluation_config = create_evaluation_config()
+    for ros_object in create_ros_objects(1.0):
+        ros_object.shape.footprint.points = [
+            Point32(x=float(i), y=float(i % 2), z=0.0) for i in range(num_points)
+        ]
+        estimated_objects = list_dynamic_object_from_ros_msg(
+            1234567890123456, [ros_object], evaluation_config
+        )
+        invalid_footprint = find_invalid_footprint([ros_object])
+        if isinstance(estimated_objects, str):
+            assert invalid_footprint == estimated_objects
+        else:
+            assert invalid_footprint is None
