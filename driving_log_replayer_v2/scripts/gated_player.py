@@ -60,9 +60,9 @@ def header_stamp(data: bytes) -> int | None:
     return sec * 1_000_000_000 + nanosec
 
 
-def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int]]]:
+def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int], int]]:
     """
-    [(messages to burst, {camera: image stamp})]: one segment per group of messages with the same
+    [(messages to burst, {camera: image stamp}, recording timestamp)]: one segment per group of messages with the same
     recording timestamp that contains gated camera images (the vehicle records a camera cycle in
     one go, and the normal player publishes such a group back to back). Bag order.
     """
@@ -76,13 +76,13 @@ def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int]]]
         for k in cameras
         for (topic_id,) in c.execute("SELECT id FROM topics WHERE name = ?", (CAMERA_TOPIC.format(k),))
     }
-    plan: list[tuple[int, dict[int, int]]] = []
+    plan: list[tuple[int, dict[int, int], int]] = []
     count, group, group_ts = 0, {}, None
     for topic_id, ts, prefix in c.execute(
         "SELECT topic_id, timestamp, substr(data, 1, 16) FROM messages ORDER BY timestamp, id"
     ):
         if ts != group_ts and group:  # the previous timestamp group had camera images: gate here
-            plan.append((count, group))
+            plan.append((count, group, group_ts))
             count, group = 0, {}
         group_ts = ts
         count += 1
@@ -91,7 +91,7 @@ def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int]]]
             stamp = header_stamp(bytes(prefix))
             if stamp is not None:
                 group[k] = stamp
-    plan.append((count, group))
+    plan.append((count, group, group_ts or 0))
     return plan
 
 
@@ -219,10 +219,11 @@ class GatedPlayer:
         """
         a = self.args
         plan = build_plan(self.bag, sorted(set(a.cameras) | set(a.petr_cameras)))
-        log(f"plan: {len(plan)} camera groups over {sum(n for n, _ in plan)} messages")
+        log(f"plan: {len(plan)} camera groups over {sum(n for n, _, _ in plan)} messages")
         t0 = time.monotonic()
         stats = {"groups": 0, "rois_waits": 0, "rois_timeouts": 0, "petr_waits": 0,
-                 "petr_timeouts": 0, "ptv3_waits": 0, "ptv3_timeouts": 0}
+                 "petr_timeouts": 0, "ptv3_waits": 0, "ptv3_timeouts": 0,
+                 "horizon_waits": 0, "horizon_timeouts": 0}
         last_image: dict[int, int] = {}
         last_anchor = -1
         last_petr_release = 0.0
@@ -230,9 +231,21 @@ class GatedPlayer:
         # a StreamPETR cycle it skipped) is not waited for again for the same input: otherwise
         # every following group waits the full timeout until the next input comes.
         petr_given_up = ptv3_given_up = None
-        for n, group in plan:
+        # Camera-lidar fusion waits a short sim time (msg3d_timeout_sec, 0.05 s) for the rois of a
+        # cloud. Sim time follows the released messages, so it must not run more than
+        # rois_horizon past an image whose rois YOLOX has not published yet.
+        outstanding: list[tuple[int, int, int]] = []  # (recording ts, camera, image stamp)
+        horizon_ns = int(a.rois_horizon * 1e9)
+        for n, group, group_ts in plan:
             if not self.alive():
                 break
+            if horizon_ns > 0:
+                due = [(k, st) for ts, k, st in outstanding if ts <= group_ts - horizon_ns and st not in self.rois[k]]
+                for k, st in due:
+                    stats["horizon_waits"] += 1
+                    if not self.wait(lambda k=k, st=st: st in self.rois[k], a.rois_timeout):
+                        stats["horizon_timeouts"] += 1
+                outstanding = [o for o in outstanding if o[2] not in self.rois[o[1]] and o[0] > group_ts - horizon_ns]
             for k in group:
                 if k not in self.rois:
                     continue  # a StreamPETR-only camera
@@ -279,6 +292,7 @@ class GatedPlayer:
                 last_petr_release = time.monotonic()
             stats["groups"] += 1
             last_image.update({k: v for k, v in group.items() if k in self.rois})
+            outstanding.extend((group_ts, k, v) for k, v in group.items() if k in self.rois)
             anchors = [group[k] for k in a.petr_anchors if k in group]
             if anchors:
                 last_anchor = min(anchors)
@@ -333,6 +347,10 @@ def main() -> None:
     p.add_argument("--petr-gate", choices=["all", "anchor", "none"], default=os.environ.get("GATED_PETR_GATE", "all"),
                    help="hold every camera image (all) or only anchor images (anchor) until StreamPETR finished")
     p.add_argument("--ptv3-timeout", type=float, default=0.2)
+    p.add_argument(
+        "--rois-horizon", type=float, default=float(os.environ.get("GATED_ROIS_HORIZON", "0.03")),
+        help="sim seconds the playback may run ahead of an image without rois (0 = off)",
+    )
     p.add_argument("--ready-timeout", type=float, default=60.0)
     p.add_argument("--player-node", default="/rosbag2_player")
     p.add_argument("--log-every", type=int, default=200)
