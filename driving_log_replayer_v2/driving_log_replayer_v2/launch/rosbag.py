@@ -183,9 +183,35 @@ def get_delay_before_play_rosbag(
     )
 
 
+def playback_duration_until_last_ground_truth(conf: dict) -> float | None:
+    """
+    Bag seconds from the bag start to the last annotated frame plus `play_until_last_gt_margin`.
+
+    The bag after the last ground-truth frame is not evaluated; playing it only costs time
+    (0-9 s of 15-60 s bags). None when the dataset or the bag metadata cannot be read.
+    """
+    try:
+        dataset = Path(conf["t4_dataset_path"])
+        samples = json.loads(dataset.joinpath("annotation", "sample.json").read_text())
+        last_us = max(sample["timestamp"] for sample in samples)
+        metadata = yaml.safe_load(dataset.joinpath("input_bag", "metadata.yaml").read_text())
+        info = metadata["rosbag2_bagfile_information"]
+        start_ns = info["starting_time"]["nanoseconds_since_epoch"]
+        bag_ns = info["duration"]["nanoseconds"]
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+    margin = float(conf.get("play_until_last_gt_margin", "1.0"))
+    duration = (last_us * 1000 - start_ns) / 1e9 + margin
+    return duration if 0.0 < duration < bag_ns / 1e9 else None
+
+
 def get_rosbag_timestamp_offset(play_cmd: list[str], context: LaunchContext) -> list[str]:
     conf = context.launch_configurations
     if conf["time_offset"] == "{}":
+        if conf.get("play_until_last_gt", "false") == "true":
+            duration = playback_duration_until_last_ground_truth(conf)
+            if duration is not None:
+                play_cmd.extend(["--playback-duration", f"{duration:.3f}"])
         return play_cmd
     time_offset = json.loads(conf["time_offset"])
     start = time_offset.get("start", None)

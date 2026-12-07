@@ -121,6 +121,16 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
         description="Topics written to the output rosbag in post process. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation.",
     ),
     DeclareLaunchArgument(
+        "play_until_last_gt",
+        default_value="false",
+        description="Stop the playback at the last annotated frame plus play_until_last_gt_margin (bag seconds): the rest of the bag is not evaluated.",
+    ),
+    DeclareLaunchArgument(
+        "play_until_last_gt_margin",
+        default_value="1.0",
+        description="Bag seconds played after the last annotated frame when play_until_last_gt is true.",
+    ),
+    DeclareLaunchArgument(
         "score_speculative",
         default_value="false",
         description="Score the frames while the result bag is recorded (low priority, sqlite3 or mcap); the post process then reuses those results. The result is the same either way.",
