@@ -94,6 +94,10 @@ def build_plan(bag: str, cameras: list[int]) -> list[tuple[int, dict[int, int]]]
     return plan
 
 
+def a_clock_all(args: argparse.Namespace) -> bool:
+    return getattr(args, "clock_mode", "all") == "all"
+
+
 class GatedPlayer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -102,6 +106,13 @@ class GatedPlayer:
         self.streampetr = self.ptv3 = self.concat = -1
         self.stop = False
         cmd = list(args.play_cmd)
+        # Bursting with a fixed-rate /clock makes sim time jump a whole group at once, and timers
+        # on sim time (e.g. the tracker's publisher) then fire once instead of once per period:
+        # publish /clock before every replayed message instead, so sim time moves in small steps.
+        if a_clock_all(args) and "--clock" in cmd:
+            i = cmd.index("--clock")
+            del cmd[i : i + 2 if i + 1 < len(cmd) and cmd[i + 1].replace(".", "").isdigit() else i + 1]
+            cmd.append("--clock-topics-all")
         for flag in ("--start-paused", "--disable-keyboard-controls"):
             if flag not in cmd:
                 cmd.append(flag)
@@ -277,6 +288,8 @@ def main() -> None:
     p.add_argument("--cameras", default="0,1,2,3,4,5")
     p.add_argument("--rois-timeout", type=float, default=3.0)
     p.add_argument("--petr-timeout", type=float, default=0.5)
+    p.add_argument("--clock-mode", choices=["all", "keep"], default=os.environ.get("GATED_CLOCK", "all"),
+                   help="all: /clock before every replayed message (default); keep: the launch's --clock")
     p.add_argument("--anchor-gap", type=float, default=float(os.environ.get("GATED_ANCHOR_GAP", "0.04")),
                    help="wall seconds between the last other StreamPETR image and the anchor image")
     p.add_argument("--petr-cameras", default="8,6,10,7,9", help="StreamPETR input cameras (x2 launch order)")
