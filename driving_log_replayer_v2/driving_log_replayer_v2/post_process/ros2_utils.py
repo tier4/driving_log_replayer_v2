@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from collections import deque
 import logging
+import os
 from pathlib import Path
+import sqlite3
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -28,6 +30,7 @@ from pyquaternion import Quaternion
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
+from rosbag2_py import MetadataIo
 from rosbag2_py import Reindexer
 from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
@@ -53,6 +56,93 @@ UNIT_MAP = {
     "millisecond": 1e-3,
     "second": 1.0,
 }
+
+
+class SqliteBagReader:
+    """
+    Reader of a one-file sqlite3 rosbag, with the interface of SequentialReader used here.
+
+    rosbag2's sqlite3 plugin computes the bag metadata on open with a query that sorts every
+    message row together with the QoS text of its topic; on a result bag of a long case that takes
+    about 8 s, every time the bag is opened. This reader takes the topics from metadata.yaml and
+    reads the messages in the order of the plugin (timestamp, then id). `open_or_none` returns None
+    when the bag is anything else, and the caller uses SequentialReader.
+    """
+
+    _BATCH = 256
+
+    def __init__(self, db_path: str, topics: list[TopicMetadata]) -> None:
+        self._connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        self._topics = topics
+        self._filter: list[str] | None = None
+        self._rows: list = []
+        self._cursor = None
+
+    @classmethod
+    def open_or_none(cls, bag_dir: str) -> SqliteBagReader | None:
+        if os.environ.get("DLR2_SQLITE_READER", "on") == "off":
+            return None
+        try:
+            metadata = MetadataIo().read_metadata(bag_dir)
+        except RuntimeError:
+            return None
+        files = list(metadata.relative_file_paths)
+        if metadata.storage_identifier != "sqlite3" or len(files) != 1:
+            return None
+        db_path = Path(bag_dir, files[0])
+        if not db_path.is_file():
+            return None
+        topics = [t.topic_metadata for t in metadata.topics_with_message_count]
+        reader = cls(str(db_path), topics)
+        db_topics = dict(reader._connection.execute("SELECT name, type FROM topics"))
+        if db_topics != {t.name: t.type for t in topics}:
+            return None  # metadata.yaml does not describe this db (e.g. an unfinished recording)
+        return reader
+
+    def get_all_topics_and_types(self) -> list[TopicMetadata]:
+        return list(self._topics)
+
+    def set_filter(self, storage_filter: StorageFilter) -> None:
+        self._filter = list(storage_filter.topics)
+        self._cursor = None
+        self._rows = []
+
+    def _query(self) -> None:
+        sql = (
+            "SELECT topics.name, messages.data, messages.timestamp FROM messages "
+            "JOIN topics ON messages.topic_id = topics.id"
+        )
+        params: list[str] = []
+        if self._filter:
+            sql += f" WHERE topics.name IN ({','.join('?' * len(self._filter))})"
+            params = self._filter
+        sql += " ORDER BY messages.timestamp, messages.id"
+        self._cursor = self._connection.execute(sql, params)
+
+    def has_next(self) -> bool:
+        if self._cursor is None:
+            self._query()
+        if not self._rows:
+            self._rows = self._cursor.fetchmany(self._BATCH)
+            self._rows.reverse()
+        return bool(self._rows)
+
+    def read_next(self) -> tuple[str, bytes, int]:
+        if not self.has_next():
+            err_msg = "no more messages"
+            raise RuntimeError(err_msg)
+        return self._rows.pop()
+
+
+def open_bag_reader(
+    storage_options: StorageOptions, converter_options: ConverterOptions
+) -> SqliteBagReader | SequentialReader:
+    """Open a SqliteBagReader when possible, otherwise rosbag2's SequentialReader."""
+    reader = SqliteBagReader.open_or_none(storage_options.uri)
+    if reader is None:
+        reader = SequentialReader()
+        reader.open(storage_options, converter_options)
+    return reader
 
 
 class RosBagManager:
@@ -132,8 +222,7 @@ class RosBagManager:
 
         # rosbag reader
         storage_options = self._get_storage_options(bag_dir, "")  # Automatically detect storage id
-        self._reader = SequentialReader()
-        self._reader.open(storage_options, converter_options)
+        self._reader = open_bag_reader(storage_options, converter_options)
         if not self._copy_all_topics:
             # do not even read the unused messages from the storage
             self._reader.set_filter(StorageFilter(topics=sorted(self._used_topics)))
