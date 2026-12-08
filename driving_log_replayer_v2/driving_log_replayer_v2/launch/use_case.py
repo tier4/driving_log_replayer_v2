@@ -25,6 +25,7 @@ from launch.actions import LogInfo
 from launch.actions import OpaqueFunction
 from launch.actions import UnsetEnvironmentVariable
 from launch.launch_description_sources import AnyLaunchDescriptionSource
+from launch_ros.actions import ComposableNodeContainer
 from launch_ros.actions import Node
 from launch_ros.actions import PushRosNamespace
 from launch_ros.actions import SetParameter
@@ -111,24 +112,41 @@ def launch_camera_2d_detector(context: LaunchContext) -> list:
         "single_camera_2d_detection.launch.xml",
     )
     image_type = conf.get("image_type", "image_raw")
-    return [
-        GroupAction(
-            [
-                PushRosNamespace("/perception/object_recognition/detection"),
-                IncludeLaunchDescription(
-                    AnyLaunchDescriptionSource(detector_launch_file.as_posix()),
-                    launch_arguments={
-                        "camera_namespace": f"camera{camera_id}",
-                        "camera_index": camera_id,
-                        "input/image": f"/sensing/camera/camera{camera_id}/{image_type}",
-                        "use_bytetrack": conf.get("use_bytetrack", "false"),
-                    }.items(),
-                ),
-            ],
-            scoped=True,  # the arguments of one camera do not leak into the next
+    # camera_2d_container: one component container per camera, so the decompressor and YOLOX
+    # share the decoded image without a copy (intra-process), as on the vehicle. Without it the
+    # detection launch starts them as standalone processes and every decoded image (~16 MB) is
+    # serialized and copied between them.
+    use_container = conf.get("camera_2d_container", "false") == "true"
+    actions = []
+    for camera_id in camera_ids:
+        container_name = f"camera{camera_id}_2d_detection_container"
+        arguments = {
+            "camera_namespace": f"camera{camera_id}",
+            "camera_index": camera_id,
+            "input/image": f"/sensing/camera/camera{camera_id}/{image_type}",
+            "use_bytetrack": conf.get("use_bytetrack", "false"),
+        }
+        group = [PushRosNamespace("/perception/object_recognition/detection")]
+        if use_container:
+            group.append(
+                ComposableNodeContainer(
+                    name=container_name,
+                    namespace="",
+                    package="rclcpp_components",
+                    executable="component_container_mt",
+                    output="screen",
+                )
+            )
+            arguments["container"] = f"/perception/object_recognition/detection/{container_name}"
+        group.append(
+            IncludeLaunchDescription(
+                AnyLaunchDescriptionSource(detector_launch_file.as_posix()),
+                launch_arguments=arguments.items(),
+            )
         )
-        for camera_id in camera_ids
-    ]
+        # scoped: the arguments of one camera do not leak into the next
+        actions.append(GroupAction(group, scoped=True))
+    return actions
 
 
 def launch_optional_nodes(context: LaunchContext) -> list:

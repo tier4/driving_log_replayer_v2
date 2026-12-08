@@ -131,6 +131,11 @@ USE_CASE_ARGS: list[DeclareLaunchArgument] = [
         description="Bag seconds played after the last annotated frame when play_until_last_gt is true.",
     ),
     DeclareLaunchArgument(
+        "camera_2d_container",
+        default_value="false",
+        description="Run the decompressor and YOLOX of each 2D detector camera in one component container (zero-copy images, as on the vehicle) instead of standalone processes.",
+    ),
+    DeclareLaunchArgument(
         "score_speculative",
         default_value="false",
         description="Score the frames while the result bag is recorded (low priority, sqlite3 or mcap); the post process then reuses those results. The result is the same either way.",
