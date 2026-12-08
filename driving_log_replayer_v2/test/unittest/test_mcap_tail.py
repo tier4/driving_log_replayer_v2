@@ -35,11 +35,11 @@ from rosbag2_py import ConverterOptions
 from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
 from rosbag2_py import StorageOptions
-from rosbag2_py import TopicMetadata
 from std_msgs.msg import String
 
 from driving_log_replayer_v2.perception.mcap_tail import MAGIC
 from driving_log_replayer_v2.perception.mcap_tail import McapTail
+from driving_log_replayer_v2.post_process.ros2_utils import get_topic_metadata
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -226,7 +226,7 @@ def test_rosbag2_zstd_chunks_same_as_sequential_reader(tmp_path: Path) -> None:
         StorageOptions(uri=str(bag_dir), storage_id="mcap", storage_preset_profile="zstd_fast"),
         ConverterOptions("cdr", "cdr"),
     )
-    writer.create_topic(TopicMetadata(0, TEXT, TEXT_TYPE, "cdr"))
+    writer.create_topic(get_topic_metadata(TEXT, TEXT_TYPE))
     for i in range(500):
         writer.write(TEXT, serialize_message(String(data=f"text {i}" * 20)), 1_000 + i)
     del writer

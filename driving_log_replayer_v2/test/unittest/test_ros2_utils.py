@@ -25,7 +25,6 @@ from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
 from rosbag2_py import StorageFilter
 from rosbag2_py import StorageOptions
-from rosbag2_py import TopicMetadata
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
@@ -53,10 +52,11 @@ def _write_bag(bag_dir: Path, storage_id: str) -> None:
     writer.open(
         StorageOptions(uri=str(bag_dir), storage_id=storage_id), ConverterOptions("cdr", "cdr")
     )
-    for i, (name, type_name) in enumerate(
-        [(OBJECTS, "autoware_perception_msgs/msg/DetectedObjects"), (TEXT, "std_msgs/msg/String")]
-    ):
-        writer.create_topic(TopicMetadata(i, name, type_name, "cdr"))
+    for name, type_name in [
+        (OBJECTS, "autoware_perception_msgs/msg/DetectedObjects"),
+        (TEXT, "std_msgs/msg/String"),
+    ]:
+        writer.create_topic(ros2_utils.get_topic_metadata(name, type_name))
     # equal timestamps across topics check the tie order (rosbag2: timestamp, then insertion)
     for i in range(20):
         stamp = 1_000_000_000 + (i // 2) * 100_000_000

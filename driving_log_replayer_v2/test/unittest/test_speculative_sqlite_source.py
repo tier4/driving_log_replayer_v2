@@ -33,7 +33,6 @@ from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
 from rosbag2_py import SequentialWriter
 from rosbag2_py import StorageOptions
-from rosbag2_py import TopicMetadata
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
@@ -63,8 +62,8 @@ def _write_bag(bag_dir: Path, num_messages: int) -> Path:
     writer.open(
         StorageOptions(uri=str(bag_dir), storage_id="sqlite3"), ConverterOptions("cdr", "cdr")
     )
-    writer.create_topic(TopicMetadata(0, OBJECTS, OBJECTS_TYPE, "cdr"))
-    writer.create_topic(TopicMetadata(1, TEXT, "std_msgs/msg/String", "cdr"))
+    writer.create_topic(ros2_utils.get_topic_metadata(OBJECTS, OBJECTS_TYPE))
+    writer.create_topic(ros2_utils.get_topic_metadata(TEXT, "std_msgs/msg/String"))
     for i in range(num_messages):
         writer.write(OBJECTS, _objects(i), 1_000 + i)
         writer.write(TEXT, serialize_message(String(data=str(i))), 1_000 + i)
