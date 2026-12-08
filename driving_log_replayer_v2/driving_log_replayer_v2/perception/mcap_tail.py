@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# cspell:ignore HIQQ QQQI libzstd
+
 """
 Read the messages of an MCAP file that is still being written (for speculative scoring).
 

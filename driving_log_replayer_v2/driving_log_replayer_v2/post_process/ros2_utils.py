@@ -32,7 +32,6 @@ from pyquaternion import Quaternion
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
-from rosbag2_py import MetadataIo
 from rosbag2_py import Reindexer
 from rosbag2_py import SequentialReader
 from rosbag2_py import SequentialWriter
@@ -44,6 +43,11 @@ from std_msgs.msg import Header
 from tf2_ros import Buffer
 from tf2_ros import Duration
 from tf2_ros import TransformException
+
+try:
+    from rosbag2_py import MetadataIo
+except ImportError:  # Humble's rosbag2_py has no MetadataIo: SqliteBagReader is then not used
+    MetadataIo = None
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -82,7 +86,7 @@ class SqliteBagReader:
 
     @classmethod
     def open_or_none(cls, bag_dir: str) -> SqliteBagReader | None:
-        if os.environ.get("DLR2_SQLITE_READER", "on") == "off":
+        if MetadataIo is None or os.environ.get("DLR2_SQLITE_READER", "on") == "off":
             return None
         try:
             metadata = MetadataIo().read_metadata(bag_dir)
@@ -185,7 +189,7 @@ def header_from_cdr(data: bytes) -> Header | None:
     )
 
 
-def _footprint_prepass_worker(args: tuple) -> dict:
+def _footprint_pre_pass_worker(args: tuple) -> dict:
     """Deserialize every n-th message of the lazy topics and run the footprint check."""
     storage_options_args, topics, types, worker, workers, check = args
     reader = open_bag_reader(StorageOptions(*storage_options_args), ConverterOptions("cdr", "cdr"))
@@ -385,7 +389,7 @@ class RosBagManager:
             for k in range(workers)
         ]
         with multiprocessing.get_context("fork").Pool(workers) as pool:
-            for errors in pool.map(_footprint_prepass_worker, jobs):
+            for errors in pool.map(_footprint_pre_pass_worker, jobs):
                 self._lazy_errors.update(errors)
         self._lazy_topics = frozenset(topics)
 

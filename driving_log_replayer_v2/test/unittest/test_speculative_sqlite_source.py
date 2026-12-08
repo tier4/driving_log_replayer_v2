@@ -38,6 +38,7 @@ from std_msgs.msg import Header
 from std_msgs.msg import String
 
 from driving_log_replayer_v2.perception import speculative
+from driving_log_replayer_v2.post_process import ros2_utils
 from driving_log_replayer_v2.post_process.ros2_utils import SqliteBagReader
 
 if TYPE_CHECKING:
@@ -46,6 +47,10 @@ if TYPE_CHECKING:
 OBJECTS = "/perception/object_recognition/objects"
 OBJECTS_TYPE = "autoware_perception_msgs/msg/DetectedObjects"
 TEXT = "/text"
+
+needs_metadata_io = pytest.mark.skipif(
+    ros2_utils.MetadataIo is None, reason="rosbag2_py.MetadataIo is not available (Humble)"
+)
 
 
 def _objects(i: int) -> bytes:
@@ -127,6 +132,7 @@ def test_sqlite_source_tolerates_missing_and_broken_files(tmp_path: Path) -> Non
     assert speculative._SqliteSource(broken_path, [OBJECTS]).poll() == []  # noqa: SLF001
 
 
+@needs_metadata_io
 def test_sqlite_bag_reader_is_read_only(tmp_path: Path) -> None:
     bag_dir = tmp_path / "bag"
     _write_bag(bag_dir, 3)

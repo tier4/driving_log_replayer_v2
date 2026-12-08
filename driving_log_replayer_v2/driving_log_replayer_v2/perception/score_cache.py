@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# cspell:ignore getpid
+
 """
 Per-frame scoring results computed during the replay (speculative scoring).
 

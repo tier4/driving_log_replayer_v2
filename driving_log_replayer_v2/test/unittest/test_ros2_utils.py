@@ -29,12 +29,17 @@ from rosbag2_py import TopicMetadata
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
+from driving_log_replayer_v2.post_process import ros2_utils
 from driving_log_replayer_v2.post_process.ros2_utils import header_from_cdr
 from driving_log_replayer_v2.post_process.ros2_utils import LazyMessage
 from driving_log_replayer_v2.post_process.ros2_utils import SqliteBagReader
 
 OBJECTS = "/perception/object_recognition/objects"
 TEXT = "/text"
+
+needs_metadata_io = pytest.mark.skipif(
+    ros2_utils.MetadataIo is None, reason="rosbag2_py.MetadataIo is not available (Humble)"
+)
 
 
 def _objects(sec: int, nanosec: int, frame_id: str, n: int) -> DetectedObjects:
@@ -73,6 +78,7 @@ def _stream(reader: object, topics: list[str] | None) -> list:
 
 
 @pytest.mark.parametrize("topics", [None, [OBJECTS], [TEXT, OBJECTS]])
+@needs_metadata_io
 def test_sqlite_bag_reader_same_as_sequential_reader(
     tmp_path: Path, topics: list[str] | None
 ) -> None:
