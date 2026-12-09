@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# cspell:ignore getaffinity
+
 from dataclasses import dataclass
+import json
+import os
 from os.path import expandvars
 from pathlib import Path
 import shutil
@@ -95,12 +99,50 @@ def localization(conf: dict[str, str]) -> ProcessInfo:
     )
 
 
+def last_result_success(result_jsonl: Path) -> bool:
+    """Return Result.Success of the last line of result.jsonl (False if it cannot be read)."""
+    try:
+        last = result_jsonl.read_text().strip().splitlines()[-1]
+        return bool(json.loads(last)["Result"]["Success"])
+    except (OSError, IndexError, KeyError, ValueError):
+        return False
+
+
+def score_workers(value: str) -> int:
+    """Return the number of scoring processes for the `score_workers` launch argument."""
+    if value.strip().lower() == "auto":
+        return max(1, min(16, len(os.sched_getaffinity(0)), _cgroup_cpu_limit()))
+    return max(1, int(value))
+
+
+def _cgroup_cpu_limit() -> int:
+    """CPUs allowed by the cgroup v2 quota (cpu.max), e.g. a pod CPU limit; 1024 if unlimited."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+    except (OSError, ValueError):
+        return 1024
+    if quota == "max":
+        return 1024
+    return max(1, int(int(quota) // int(period)))
+
+
 def perception() -> ProcessInfo:
     def _run_perception_and_replace_rosbag(context: LaunchContext) -> list:
         conf = context.launch_configurations
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
+        # evaluation_only_on_success: always write the small copy; once the verdict is known,
+        # a passed case keeps only the small copy, a failed one keeps the full replay bag for
+        # review (and the small copy, with the evaluation topics, in the result archive).
+        on_success = conf["result_bag_mode"] == "evaluation_only_on_success"
+        # an explicit DLR2_SCORE_WORKERS in the environment wins over the launch argument
+        os.environ.setdefault(
+            "DLR2_SCORE_WORKERS", str(score_workers(conf.get("score_workers", "1")))
+        )
+        cache_dir = Path(conf["result_bag_path"]).parent.joinpath("score_cache")
+        if conf.get("score_speculative", "false") == "true":
+            os.environ.setdefault("DLR2_SCORE_CACHE", cache_dir.as_posix())
         evaluate_perception(
             conf["scenario_path"],
             conf["result_bag_path"],
@@ -118,12 +160,22 @@ def perception() -> ProcessInfo:
             conf["enable_analysis"],
             conf["analysis_max_distance"],
             conf["analysis_distance_interval"],
+            "evaluation_only" if on_success else conf["result_bag_mode"],
         )
+        shutil.rmtree(cache_dir, ignore_errors=True)  # speculative scoring results, not a result
+        copy_path = Path(conf["result_archive_path"]).joinpath("result_bag")
+        if on_success and not last_result_success(absolute_result_jsonl_path):
+            shutil.move(
+                copy_path.as_posix(), copy_path.with_name("result_bag_evaluation").as_posix()
+            )
+            return [
+                LogInfo(msg="perception post process finished (failed case: full result bag kept).")
+            ]
         shutil.rmtree(
             Path(conf["result_bag_path"]).as_posix(),
         )
         shutil.move(
-            Path(conf["result_archive_path"]).joinpath("result_bag").as_posix(),
+            copy_path.as_posix(),
             Path(conf["result_bag_path"]).as_posix(),
         )
         return [LogInfo(msg="perception post process finished.")]

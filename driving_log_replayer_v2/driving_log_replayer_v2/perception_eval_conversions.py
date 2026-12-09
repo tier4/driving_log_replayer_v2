@@ -508,6 +508,28 @@ def get_perception_label_str(classification: ObjectClassification) -> str:
     return label_str_dict.get(classification.label, "other")
 
 
+def find_invalid_footprint(
+    objects: list[DetectedObject] | list[TrackedObject] | list[PredictedObject],
+) -> str | None:
+    """
+    Check the footprints without converting the objects.
+
+    NOTE: This must be kept the same as the footprint check of `list_dynamic_object_from_ros_msg`,
+    which is the only case where it returns str.
+
+    Args:
+        objects (list[DetectedObject] | list[TrackedObject] | list[PredictedObject]): The objects of the ROS message.
+
+    Returns:
+        str | None: The error message of the first invalid footprint, None if all footprints are valid.
+
+    """
+    for perception_object in objects:
+        if 1 <= len(perception_object.shape.footprint.points) < 3:  # noqa
+            return f"Unexpected footprint length: {len(perception_object.shape.footprint.points)=}"
+    return None
+
+
 def list_dynamic_object_from_ros_msg(
     unix_time_microsec: int,
     objects: list[DetectedObject] | list[TrackedObject] | list[PredictedObject],

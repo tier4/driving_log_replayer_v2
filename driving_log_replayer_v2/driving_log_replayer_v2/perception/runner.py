@@ -12,11 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# cspell:ignore chunksize
+
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
+import gc
+import logging
+import multiprocessing
+from multiprocessing.reduction import ForkingPickler
+import os
 from pathlib import Path
+import pickle
+import sys
 from typing import Any
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -24,12 +34,19 @@ from typing import TypeVar
 from autoware_perception_msgs.msg import DetectedObjects
 from autoware_perception_msgs.msg import PredictedObjects
 from autoware_perception_msgs.msg import TrackedObjects
+from perception_eval.common.object import DynamicObject
+from rclpy.serialization import serialize_message
+import simplejson
 from std_msgs.msg import Header
 from std_msgs.msg import String
 
 from driving_log_replayer_v2.evaluator import DLREvaluatorV2
+from driving_log_replayer_v2.perception import score_cache
 from driving_log_replayer_v2.perception.analyze import analyze
 from driving_log_replayer_v2.perception.evaluation_manager import PerceptionEvaluationManager
+import driving_log_replayer_v2.perception.evaluator as perception_evaluator
+from driving_log_replayer_v2.perception.evaluator import PendingFrame
+from driving_log_replayer_v2.perception.evaluator import PendingGroundTruth
 from driving_log_replayer_v2.perception.evaluator import PerceptionInvalidReason
 from driving_log_replayer_v2.perception.models import PerceptionResult
 from driving_log_replayer_v2.perception.models import PerceptionScenario
@@ -40,15 +57,18 @@ from driving_log_replayer_v2.perception.topics import load_evaluation_topics
 import driving_log_replayer_v2.perception_eval_conversions as eval_conversions
 from driving_log_replayer_v2.planning_control import PlanningFactorResult
 from driving_log_replayer_v2.post_process.evaluation_manager import TailIgnoreBuffer
+from driving_log_replayer_v2.post_process.ros2_utils import get_header
 from driving_log_replayer_v2.post_process.ros2_utils import get_topic_metadata
+from driving_log_replayer_v2.post_process.ros2_utils import LazyMessage
 from driving_log_replayer_v2.post_process.ros2_utils import lookup_transform
 from driving_log_replayer_v2.post_process.runner import ConvertedData
 from driving_log_replayer_v2.post_process.runner import Runner
 from driving_log_replayer_v2.post_process.runner import UseCaseInfo
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from geometry_msgs.msg import TransformStamped
-    from perception_eval.common.object import DynamicObject
     from perception_eval.config import PerceptionEvaluationConfig
     from perception_eval.evaluation.result.perception_frame_result import PerceptionFrameResult
     from perception_eval.tool import PerceptionAnalyzer3D
@@ -65,38 +85,238 @@ PerceptionMsgType = TypeVar("PerceptionMsgType", DetectedObjects, TrackedObjects
 @dataclass(frozen=True, slots=True)
 class PerceptionEvalData:
     interpolation: bool
-    estimated_objects: list[DynamicObject] | str  # str for error message
+    # str for error message, Callable for the conversion deferred until ground truth is found
+    estimated_objects: list[DynamicObject] | str | Callable[[], list[DynamicObject] | str]
 
 
 def convert_to_perception_eval(
     msg: PerceptionMsgType,
     subscribed_timestamp_nanosec: int,
     evaluation_config: PerceptionEvaluationConfig,
+    *,
+    defer_conversion: bool = False,
 ) -> ConvertedData:
-    """Convert ROS message to PerceptionEvalData."""
+    """
+    Convert ROS message to PerceptionEvalData.
+
+    Args:
+        msg (PerceptionMsgType): The ROS message to be converted.
+        subscribed_timestamp_nanosec (int): The timestamp when the message was subscribed, in nanoseconds.
+        evaluation_config (PerceptionEvaluationConfig): The evaluation config of the topic.
+        defer_conversion (bool): If True, the objects are not converted here. `estimated_objects` is the error message if the objects are known to be invalid, otherwise a callable which converts them. PerceptionEvaluator calls it only when ground truth is found.
+
+    Returns:
+        ConvertedData: The converted data.
+
+    """
+    if isinstance(msg, LazyMessage):
+        # parallel scoring: the footprint check ran in the pre-pass, the workers deserialize
+        lazy, msg_type = msg, msg.msg_type
+        if not defer_conversion:
+            msg = lazy.deserialize()
+    else:
+        lazy, msg_type = None, type(msg)
     header_timestamp_microsec: int = eval_conversions.unix_time_microsec_from_ros_msg(msg.header)
     subscribed_timestamp_microsec: int = eval_conversions.unix_time_microsec_from_ros_time_nanosec(
         subscribed_timestamp_nanosec
     )
-    estimated_objects: list[DynamicObject] | str = (
-        eval_conversions.list_dynamic_object_from_ros_msg(
+    estimated_objects: list[DynamicObject] | str | Callable[[], list[DynamicObject] | str]
+    if defer_conversion and lazy is not None:
+        estimated_objects = (
+            lazy.footprint_error
+            if lazy.footprint_error is not None
+            else partial(_convert_lazy, header_timestamp_microsec, lazy, evaluation_config)
+        )
+    elif defer_conversion:
+        # NOTE: The only invalid case of the conversion is checked now, because
+        #       INVALID_ESTIMATED_OBJECTS has priority over NO_GROUND_TRUTH in the evaluator.
+        invalid_footprint = eval_conversions.find_invalid_footprint(msg.objects)
+        estimated_objects = (
+            invalid_footprint
+            if invalid_footprint is not None
+            else partial(
+                eval_conversions.list_dynamic_object_from_ros_msg,
+                header_timestamp_microsec,
+                msg.objects,
+                evaluation_config,
+            )
+        )
+    else:
+        estimated_objects = eval_conversions.list_dynamic_object_from_ros_msg(
             header_timestamp_microsec,
             msg.objects,
             evaluation_config,
         )
-    )
-    if isinstance(msg, DetectedObjects):
+    if issubclass(msg_type, DetectedObjects):
         interpolation: bool = False
-    elif isinstance(msg, TrackedObjects | PredictedObjects):
+    elif issubclass(msg_type, TrackedObjects | PredictedObjects):
         interpolation: bool = True
     else:
-        err_msg = f"Unknown message type: {type(msg)}"
+        err_msg = f"Unknown message type: {msg_type}"
         raise TypeError(err_msg)
 
     return ConvertedData(
         header_timestamp=header_timestamp_microsec,
         subscribed_timestamp=subscribed_timestamp_microsec,
         data=PerceptionEvalData(interpolation, estimated_objects),
+    )
+
+
+def _convert_lazy(
+    header_timestamp_microsec: int,
+    lazy: LazyMessage,
+    evaluation_config: PerceptionEvaluationConfig,
+) -> list[DynamicObject] | str:
+    """Deserialize a LazyMessage and convert its objects (runs in a scoring worker)."""
+    return eval_conversions.list_dynamic_object_from_ros_msg(
+        header_timestamp_microsec, lazy.deserialize().objects, evaluation_config
+    )
+
+
+#: object message types whose messages are read lazily in parallel scoring
+_LAZY_TYPES = (
+    "autoware_perception_msgs/msg/DetectedObjects",
+    "autoware_perception_msgs/msg/TrackedObjects",
+    "autoware_perception_msgs/msg/PredictedObjects",
+)
+
+
+#: (PerceptionResult, frames) set by the parent right before it forks the scoring workers;
+#: the workers inherit it, so frames are never pickled on the way in.
+_PARALLEL_STATE: tuple | None = None
+
+
+#: [(PerceptionEvaluationManager, add_frame_result kwargs)] set right before the fork.
+_PARALLEL_FRAMES: tuple | None = None
+#: ("perception", frame_result, header, stamp, map_to_baselink); one more item = precomputed
+_PLAIN_EVENT_LEN = 5
+
+
+class PickledFrameResult:
+    """
+    Stand-in for a PerceptionFrameResult computed in a scoring worker.
+
+    Carries what the parent reads (`frame_name`, `detection_frame`) and the worker's pickle of the
+    whole frame; pickling the stand-in writes `pickle.loads(blob)`, so scene_result.pkl still loads
+    as a list of PerceptionFrameResult objects (without importing this module).
+    """
+
+    __slots__ = ("_blob", "detection_frame", "frame_name")
+
+    def __init__(self, frame_name: str, detection_frame: Any, blob: bytes) -> None:
+        self.frame_name = frame_name
+        self.detection_frame = detection_frame
+        self._blob = blob
+
+    def __reduce__(self) -> tuple:
+        return (pickle.loads, (self._blob,))
+
+
+def _rebuild_from_state(cls: type, state: dict) -> Any:
+    obj = cls.__new__(cls)
+    obj.__dict__.update(state)
+    return obj
+
+
+def _reduce_by_state(obj: Any) -> tuple:
+    return _rebuild_from_state, (type(obj), obj.__dict__)
+
+
+def _register_exact_transport() -> None:
+    """
+    Send perception_eval objects from the scoring workers as exact copies of their state.
+
+    Many perception_eval classes pickle as "call the constructor again with the original
+    arguments" (`__reduce__`). That loses changes made after construction: e.g. the interpolated
+    ego pose set with `TransformDict.__setitem__` (FrameGroundTruth and TransformDict rebuild from
+    the matrices they were created with), and Map recomputes its APs. The serial scorer works on
+    the objects themselves, so the workers' frames must arrive unchanged. Only the pool transport
+    (ForkingPickler) is affected; scene_result.pkl is still written with the classes' own pickling.
+    """
+    for module_name, module in list(sys.modules.items()):
+        if module is None or not module_name.startswith("perception_eval."):
+            continue
+        for cls in vars(module).values():
+            if (
+                isinstance(cls, type)
+                and cls.__module__ == module_name
+                and getattr(cls, "__reduce__", None) is not object.__reduce__
+                and "__slots__" not in vars(cls)
+            ):
+                ForkingPickler.register(cls, _reduce_by_state)
+
+
+def _encode_objects(computed: tuple) -> tuple:
+    """
+    Worker: encode the objects description of one criterion result to JSON here.
+
+    The descriptions are most of each result.jsonl line (~65 kB per criterion); as RawJSON the
+    parent's `json.dumps(..., ignore_nan=True)` copies the text as it is, and the line is the
+    same as encoding the list there.
+    """
+    result, scores, info, objects = computed
+    if objects is None:
+        return computed
+    return result, scores, info, simplejson.RawJSON(simplejson.dumps(objects, ignore_nan=True))
+
+
+def _compute_frame_all(index: int) -> tuple:
+    """Worker: one deferred frame (matching, evaluation, and criteria/markers when written)."""
+    pending, need, perc_result, compact = _PARALLEL_FRAMES
+    manager, kwargs, _ = pending[index]
+    return compute_frame(manager, kwargs, need.get(index), perc_result, compact=compact)
+
+
+def compute_frame(
+    manager: Any, kwargs: dict, header: Header | None, perc_result: Any, *, compact: bool
+) -> tuple:
+    """
+    Compute one deferred frame: matching, evaluation, and criteria/markers when `header` is set.
+
+    Depends only on its arguments (no tracking metrics): the parallel scoring workers and the
+    speculative scorer (perception/speculative.py) compute the same result from the same message.
+    """
+    if callable(kwargs["estimated_objects"]):
+        # deferred conversion of the estimated objects (see PerceptionEvaluator.evaluate_frame)
+        objects = kwargs["estimated_objects"]()
+        if not (isinstance(objects, list) and all(isinstance(o, DynamicObject) for o in objects)):
+            msg = f"deferred conversion returned invalid objects: {objects!r:.200}"
+            raise TypeError(msg)
+        kwargs = {**kwargs, "estimated_objects": objects}
+    if isinstance(kwargs["ground_truth_now_frame"], PendingGroundTruth):
+        kwargs = {
+            **kwargs,
+            "ground_truth_now_frame": kwargs["ground_truth_now_frame"].resolve(manager),
+        }
+    manager.frame_results = []  # no tracking metrics: the frame does not use the previous one
+    frame = manager.add_frame_result(**kwargs)
+    extra = None
+    if header is not None:
+        marker_ground_truth, marker_results = convert_to_ros_msg(frame, header)
+        extra = (
+            [_encode_objects(computed) for computed in perc_result.compute(frame)],
+            serialize_message(marker_ground_truth),
+            serialize_message(marker_results),
+        )
+    if compact:
+        blob = pickle.dumps(frame, protocol=pickle.HIGHEST_PROTOCOL)
+        return frame.frame_name, getattr(frame, "detection_frame", None), blob, extra
+    return frame, extra
+
+
+def _compute_criteria(index: int) -> tuple:
+    """
+    Worker: per-criterion results and the serialized markers of one frame.
+
+    Pure; the counters and the bag writer stay in the parent.
+    """
+    perc_result, frames, headers = _PARALLEL_STATE
+    frame = frames[index]
+    marker_ground_truth, marker_results = convert_to_ros_msg(frame, headers[index])
+    return (
+        [_encode_objects(computed) for computed in perc_result.compute(frame)],
+        serialize_message(marker_ground_truth),
+        serialize_message(marker_results),
     )
 
 
@@ -133,6 +353,7 @@ class PerceptionRunner(Runner):
         enable_analysis: str,
         analysis_max_distance: str,
         analysis_distance_interval: str,
+        result_bag_mode: str = "full",
     ) -> None:
         # additional instance variables
         self._enable_metrics_details = enable_metrics_details
@@ -152,11 +373,164 @@ class PerceptionRunner(Runner):
             degradation_topic,
             ignore_frames,
             enable_analysis,
+            result_bag_mode,
         )
 
         # NOTE: the parsed setting is taken from the evaluation manager because the scenario is
         #       used as fallback when the launch argument is not set.
         self._tail_ignore_buffer = TailIgnoreBuffer(self.perc_eval_manager.get_ignore_frames().last)
+        # Parallel scoring (DLR2_SCORE_WORKERS > 1): result writes are collected in order and
+        # replayed after the criteria of all frames were computed in worker processes.
+        self._deferred_writes: list[tuple] | None = None
+        self._score_workers = max(1, int(os.environ.get("DLR2_SCORE_WORKERS", "1") or "1"))
+
+    def evaluate(self) -> None:
+        """Evaluate the rosbag; with DLR2_SCORE_WORKERS > 1 the criteria run in parallel."""
+        if self._score_workers <= 1:
+            super().evaluate()
+            return
+        self._deferred_writes = []
+        perception_evaluator.DEFERRED_FRAMES = []
+        if os.environ.get("DLR2_SCORE_LAZY", "on") != "off" and not self.is_planning_factor():
+            self._rosbag_manager.check_lazy_topics(
+                [
+                    topic
+                    for use_case in self._use_cases.values()
+                    for topic in use_case.evaluation_manager.get_evaluation_topics()
+                    if self._rosbag_manager.topic_type(topic) in _LAZY_TYPES
+                ],
+                eval_conversions.find_invalid_footprint,
+                self._score_workers,
+            )
+        try:
+            for (
+                topic_name,
+                msg,
+                subscribed_timestamp_nanosec,
+            ) in self._rosbag_manager.read_messages():
+                frame_result = self._evaluate_frame(topic_name, msg, subscribed_timestamp_nanosec)
+                if topic_name in self._degradation_topics:
+                    self._write_result(frame_result, get_header(msg), subscribed_timestamp_nanosec)
+            self._flush_tail_ignore_buffer()
+            pending, perception_evaluator.DEFERRED_FRAMES = (
+                perception_evaluator.DEFERRED_FRAMES,
+                None,
+            )
+        finally:
+            perception_evaluator.DEFERRED_FRAMES = None
+        self._resolve_deferred_frames(pending)
+        self._replay_deferred_writes()
+        self._evaluate_on_post_process()
+        self._close()
+        self._merge_results()
+        if self._enable_analysis == "true":
+            self._analysis()
+
+    def _resolve_deferred_frames(self, pending: list) -> None:  # noqa: C901, PLR0912
+        """
+        Compute the deferred frames in workers and put the results in place, in order.
+
+        One worker call per frame: matching and frame evaluation, and for the frames that are
+        written as valid also the criteria and the serialized markers. Without metrics details the
+        parent only needs `frame_name` / `detection_frame` and the pickle of each frame, so the
+        workers send a compact stand-in instead of the frame (unpickling ~200 MB of frame results
+        in the parent took longer than computing them).
+        """
+        if not pending:
+            return
+        need = {
+            event[1].data.index: event[2]
+            for event in self._deferred_writes or []
+            if event[0] == "perception"
+            and event[1].is_valid
+            and isinstance(event[1].data, PendingFrame)
+        }
+        compact = self._enable_metrics_details != "true"
+        global _PARALLEL_FRAMES  # noqa: PLW0603 - read by forked workers, see _compute_frame_all
+        _PARALLEL_FRAMES = (pending, need, self.perc_result, compact)
+        if not compact:
+            _register_exact_transport()  # the parent keeps the workers' frames themselves
+        cached = score_cache.load_all(pending, need) if compact else {}
+        todo = [index for index in range(len(pending)) if index not in cached]
+        try:
+            ctx = multiprocessing.get_context("fork")
+            computed: list = []
+            if todo:
+                with ctx.Pool(min(self._score_workers, len(todo))) as pool:
+                    chunk = max(1, len(todo) // (self._score_workers * 8))
+                    computed = pool.map(_compute_frame_all, todo, chunksize=chunk)
+        finally:
+            _PARALLEL_FRAMES = None
+        results = [cached.get(index) for index in range(len(pending))]
+        for index, result in zip(todo, computed, strict=True):
+            results[index] = result
+        if cached:
+            logging.getLogger(__name__).info(
+                "speculative scoring: %d of %d frames taken from the cache",
+                len(cached),
+                len(pending),
+            )
+        frames: list = []
+        self._precomputed_by_index = {}
+        for index, ((manager, _, _), result) in enumerate(zip(pending, results, strict=True)):
+            if compact:
+                frame_name, detection_frame, blob, extra = result
+                frame = PickledFrameResult(frame_name, detection_frame, blob)
+            else:
+                frame, extra = result
+            manager.frame_results.append(frame)
+            frames.append(frame)
+            if extra is not None:
+                self._precomputed_by_index[index] = extra
+        for i, event in enumerate(self._deferred_writes or []):
+            if event[0] == "perception" and isinstance(event[1].data, PendingFrame):
+                index = event[1].data.index
+                event[1].data = frames[index]
+                if index in self._precomputed_by_index:
+                    self._deferred_writes[i] = (*event, self._precomputed_by_index[index])
+
+    def _replay_deferred_writes(self) -> None:
+        writes, self._deferred_writes = self._deferred_writes or [], None
+        # valid frames not computed by _resolve_deferred_frames (e.g. with tracking metrics)
+        rest = [
+            w
+            for w in writes
+            if w[0] == "perception" and w[1].is_valid and len(w) == _PLAIN_EVENT_LEN
+        ]
+        frames = [w[1].data for w in rest]
+        headers = [w[2] for w in rest]
+        global _PARALLEL_STATE  # noqa: PLW0603 - read by forked workers, see _compute_criteria
+        _PARALLEL_STATE = (self.perc_result, frames, headers)
+        try:
+            if frames:
+                ctx = multiprocessing.get_context("fork")
+                with ctx.Pool(self._score_workers) as pool:
+                    chunk = max(1, len(frames) // (self._score_workers * 8))
+                    computed = iter(
+                        pool.map(_compute_criteria, range(len(frames)), chunksize=chunk)
+                    )
+            else:
+                computed = iter(())
+        finally:
+            _PARALLEL_STATE = None
+        for event in writes:
+            if event[0] == "ignored":
+                self._write_ignored_frame(*event[1:])
+                continue
+            frame_result, header, stamp, map_to_baselink_dict = event[1:5]
+            if not frame_result.is_valid:
+                precomputed = None
+            elif len(event) == _PLAIN_EVENT_LEN + 1:
+                precomputed = event[5]
+            else:
+                precomputed = next(computed)
+            self._write_perception_result(
+                frame_result,
+                header,
+                stamp,
+                map_to_baselink_dict=map_to_baselink_dict,
+                precomputed=precomputed,
+            )
 
     def _modify_scenario(self, scenario: PerceptionScenario) -> PerceptionScenario:
         if self._ignore_target_uuids == "true":
@@ -267,10 +641,12 @@ class PerceptionRunner(Runner):
             return convert_to_planning_factor(msg, subscribed_timestamp_nanosec, topic_name)
 
         # convert ros to perception_eval
+        # NOTE: The objects are converted by the evaluator only when ground truth is found.
         return convert_to_perception_eval(
             msg,
             subscribed_timestamp_nanosec,
             self.perc_eval_manager.get_evaluation_config(topic_name),
+            defer_conversion=True,
         )
 
     def _write_result(
@@ -334,6 +710,11 @@ class PerceptionRunner(Runner):
         self, skip_counter: int, header: Header, subscribed_timestamp_nanosec: int
     ) -> None:
         """Write the result line of a frame ignored by the `last:N` setting."""
+        if self._deferred_writes is not None:
+            self._deferred_writes.append(
+                ("ignored", skip_counter, header, subscribed_timestamp_nanosec)
+            )
+            return
         self.perc_result.set_info_frame(
             {"Reason": PerceptionInvalidReason.IGNORED_FRAME.name}, skip_counter
         )
@@ -347,37 +728,69 @@ class PerceptionRunner(Runner):
         )
 
     def _write_perception_result(
-        self, frame_result: FrameResult, header: Header, subscribed_timestamp_nanosec: int
+        self,
+        frame_result: FrameResult,
+        header: Header,
+        subscribed_timestamp_nanosec: int,
+        *,
+        map_to_baselink_dict: dict | None = None,
+        precomputed: tuple | None = None,
     ) -> None:
-        if frame_result.is_valid:
+        if frame_result.is_valid and map_to_baselink_dict is None:
             # NOTE: In offline evaluation using rosbag with SequentialReader(), messages are processed one-by-one.
             #       So it is impossible to get transform of future unless explicitly set the tf of future in the buffer.
             map_to_baselink: TransformStamped = lookup_transform(
                 self._rosbag_manager.get_tf_buffer(),
                 header.stamp,
             )
-
+            map_to_baselink_dict = DLREvaluatorV2.transform_stamped_with_euler_angle(
+                map_to_baselink
+            )
+        if self._deferred_writes is not None:
+            # parallel scoring: keep the order (valid and invalid frames alike) and the tf state
+            # of this moment; the line is written after the criteria were computed in parallel
+            self._deferred_writes.append(
+                (
+                    "perception",
+                    frame_result,
+                    header,
+                    subscribed_timestamp_nanosec,
+                    map_to_baselink_dict,
+                )
+            )
+            return
+        if frame_result.is_valid:
             # handle evaluate_frame is success
             self.perc_result.set_frame(
                 frame_result.data,
                 frame_result.skip_counter,
-                map_to_baselink=DLREvaluatorV2.transform_stamped_with_euler_angle(map_to_baselink),
+                map_to_baselink=map_to_baselink_dict,
+                precomputed=None if precomputed is None else precomputed[0],
             )
 
-            marker_ground_truth, marker_results = convert_to_ros_msg(
-                frame_result.data,
-                header,
-            )
+            if precomputed is not None:
+                # markers built and serialized by the scoring worker
+                self._rosbag_manager.write_serialized_results(
+                    "/driving_log_replayer_v2/marker/ground_truth", precomputed[1], header.stamp
+                )
+                self._rosbag_manager.write_serialized_results(
+                    "/driving_log_replayer_v2/marker/results", precomputed[2], header.stamp
+                )
+            else:
+                marker_ground_truth, marker_results = convert_to_ros_msg(
+                    frame_result.data,
+                    header,
+                )
 
-            # write ground truth as ROS message
-            self._rosbag_manager.write_results(
-                "/driving_log_replayer_v2/marker/ground_truth",
-                marker_ground_truth,
-                header.stamp,
-            )  # ground truth
-            self._rosbag_manager.write_results(
-                "/driving_log_replayer_v2/marker/results", marker_results, header.stamp
-            )  # results including evaluation topic and ground truth
+                # write ground truth as ROS message
+                self._rosbag_manager.write_results(
+                    "/driving_log_replayer_v2/marker/ground_truth",
+                    marker_ground_truth,
+                    header.stamp,
+                )  # ground truth
+                self._rosbag_manager.write_results(
+                    "/driving_log_replayer_v2/marker/results", marker_results, header.stamp
+                )  # results including evaluation topic and ground truth
         # handle when add_frame is fail caused by failed object conversion or no ground truth
         elif frame_result.invalid_reason in {
             PerceptionInvalidReason.NO_GROUND_TRUTH,
@@ -471,31 +884,51 @@ def evaluate(
     enable_analysis: str,
     analysis_max_distance: str,
     analysis_distance_interval: str,
+    result_bag_mode: str = "full",
 ) -> None:
+    if score_cache.cache_dir() is not None:
+        score_cache.configure(scenario_path, t4_dataset_path)  # frames scored during the replay
     evaluation_topics_with_task = load_evaluation_topics(
         evaluation_detection_topic_regex,
         evaluation_tracking_topic_regex,
         evaluation_prediction_topic_regex,
     )
 
-    runner = PerceptionRunner(
-        scenario_path,
-        rosbag_dir_path,
-        t4_dataset_path,
-        result_jsonl_path,
-        result_archive_path,
-        storage,
-        evaluation_topics_with_task,
-        degradation_topic,
-        ignore_frames,
-        ignore_target_uuids,
-        enable_metrics_details,
-        enable_analysis,
-        analysis_max_distance,
-        analysis_distance_interval,
-    )
-
-    runner.evaluate()
+    # Automatic GC walks the millions of loaded objects again and again (a 9 s pause right after
+    # loading the dataset), and in forked scoring workers it touches inherited pages, which
+    # forces copy-on-write copies of the whole heap per worker. Measured on 8a4df177 with 8
+    # workers: 65 s / 5.9 GiB peak with GC, 53 s / 2.4 GiB without. DLR2_SCORE_GC: auto (off
+    # in parallel mode), off, on.
+    gc_mode = os.environ.get("DLR2_SCORE_GC", "auto")
+    workers = int(os.environ.get("DLR2_SCORE_WORKERS", "1") or "1")
+    gc_off = gc_mode == "off" or (gc_mode == "auto" and workers > 1)
+    if gc_off:
+        gc.disable()
+    try:
+        runner = PerceptionRunner(
+            scenario_path,
+            rosbag_dir_path,
+            t4_dataset_path,
+            result_jsonl_path,
+            result_archive_path,
+            storage,
+            evaluation_topics_with_task,
+            degradation_topic,
+            ignore_frames,
+            ignore_target_uuids,
+            enable_metrics_details,
+            enable_analysis,
+            analysis_max_distance,
+            analysis_distance_interval,
+            result_bag_mode,
+        )
+        if gc_off:
+            gc.freeze()  # the loaded dataset and configs are never collected anyway
+        runner.evaluate()
+    finally:
+        if gc_off:
+            gc.unfreeze()
+            gc.enable()
 
 
 def parse_args() -> argparse.Namespace:
@@ -568,6 +1001,12 @@ def parse_args() -> argparse.Namespace:
         default="150",
         help="Distance interval for analysis.",
     )
+    parser.add_argument(
+        "--result-bag-mode",
+        default="full",
+        choices=["full", "evaluation_only"],
+        help="Topics written to the output rosbag. 'full' copies all topics of the input rosbag. 'evaluation_only' reads and copies only the topics used by the evaluation.",
+    )
     return parser.parse_args()
 
 
@@ -590,6 +1029,7 @@ def main() -> None:
         args.enable_analysis,
         args.analysis_max_distance,
         args.analysis_distance_interval,
+        args.result_bag_mode,
     )
 
 
