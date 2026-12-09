@@ -141,6 +141,7 @@ def test_sqlite_bag_reader_is_read_only(tmp_path: Path) -> None:
         reader._connection.execute("DELETE FROM messages")  # noqa: SLF001
 
 
+@needs_metadata_io  # the inserted row uses the Jazzy topics schema
 def test_sqlite_bag_reader_not_used_when_metadata_does_not_match_the_db(tmp_path: Path) -> None:
     bag_dir = tmp_path / "bag"
     db_path = _write_bag(bag_dir, 3)
