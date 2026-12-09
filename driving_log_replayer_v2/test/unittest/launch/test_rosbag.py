@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from launch.actions import ExecuteProcess
+from launch_ros.actions import Node
+import yaml
 
 # rosbag.py resolves the package share directory at import time.
 with patch("ament_index_python.packages.get_package_share_directory", return_value="/tmp"):  # noqa: S108
+    from driving_log_replayer_v2.launch.rosbag import get_delay_before_play_rosbag
+    from driving_log_replayer_v2.launch.rosbag import get_ready_publisher_topics
     from driving_log_replayer_v2.launch.rosbag import user_defined_remap
 
 CONCAT_TOPIC = "/sensing/lidar/concatenated/pointcloud"
@@ -47,3 +55,76 @@ def test_user_defined_remap_without_autoware_keeps_concat() -> None:
     # sensing is not evaluated when autoware is not launched
     assert user_defined_remap(_make_conf("false", None)) == [CONCAT_REMAP, OTHER_REMAP]
     assert user_defined_remap(_make_conf("false", "false")) == [CONCAT_REMAP, OTHER_REMAP]
+
+
+def _make_ready_conf(tmp_path: Path, scenario_degradation_topic: str | None = None) -> dict:
+    scenario: dict = {"Evaluation": {}}
+    if scenario_degradation_topic is not None:
+        scenario["Evaluation"]["degradation_topic"] = scenario_degradation_topic
+    scenario_path = tmp_path.joinpath("scenario.yaml")
+    scenario_path.write_text(yaml.safe_dump(scenario))
+    return {
+        "scenario_path": scenario_path.as_posix(),
+        "play_ready_publisher_topics": "",
+        "degradation_topic": "",
+    }
+
+
+def test_get_ready_publisher_topics_argument(tmp_path: Path) -> None:
+    conf = _make_ready_conf(tmp_path, "/scenario/objects")
+    conf["degradation_topic"] = "/argument/objects"
+    conf["play_ready_publisher_topics"] = "/a,/b"
+    assert get_ready_publisher_topics(conf) == "/a,/b"
+    conf["play_ready_publisher_topics"] = "None"
+    assert get_ready_publisher_topics(conf) == ""
+
+
+def test_get_ready_publisher_topics_degradation_topic(tmp_path: Path) -> None:
+    conf = _make_ready_conf(tmp_path, "/scenario/objects")
+    conf["degradation_topic"] = "/argument/objects"
+    # the launch argument has priority over the scenario
+    assert get_ready_publisher_topics(conf) == "/argument/objects"
+    conf["degradation_topic"] = "None"
+    assert get_ready_publisher_topics(conf) == "/scenario/objects"
+
+
+def test_get_ready_publisher_topics_default(tmp_path: Path) -> None:
+    conf = _make_ready_conf(tmp_path)
+    assert get_ready_publisher_topics(conf) == "/perception/object_recognition/objects"
+
+
+def _make_delay_context(tmp_path: Path, play_start: str) -> SimpleNamespace:
+    conf = _make_ready_conf(tmp_path)
+    conf |= {
+        "play_start": play_start,
+        "play_delay": "10.0",
+        "input_bag": tmp_path.joinpath("input_bag").as_posix(),
+        "play_ready_subscriber_regex": "^/tf$",
+        "play_ready_connected_regex": "None",
+        "play_ready_settle_time": "2.0",
+    }
+    return SimpleNamespace(launch_configurations=conf)
+
+
+def test_get_delay_before_play_rosbag_delay(tmp_path: Path) -> None:
+    on_exit = ExecuteProcess(cmd=["true"])
+    action = get_delay_before_play_rosbag(
+        _make_delay_context(tmp_path, "delay"), "wait", ["--topics"], ["--remap"], on_exit
+    )
+    # default: same fixed sleep as before
+    assert isinstance(action, ExecuteProcess)
+    assert not isinstance(action, Node)
+    assert [part[0].text for part in action.cmd] == ["sleep", "10.0"]
+
+
+def test_get_delay_before_play_rosbag_ready(tmp_path: Path) -> None:
+    on_exit = ExecuteProcess(cmd=["true"])
+    action = get_delay_before_play_rosbag(
+        _make_delay_context(tmp_path, "ready"),
+        "wait",
+        ["--topics", "/tf", "/sensing/lidar/top/pandar_packets"],
+        ["--remap", "/perception/objects:=/unused/perception/objects"],
+        on_exit,
+    )
+    assert isinstance(action, Node)
+    assert action.node_executable == "wait_for_autoware_ready.py"
