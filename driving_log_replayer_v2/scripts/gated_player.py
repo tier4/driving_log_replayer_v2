@@ -339,7 +339,7 @@ def main() -> None:
     p.add_argument("--petr-timeout", type=float, default=0.5)
     p.add_argument("--clock-mode", choices=["all", "keep"], default=os.environ.get("GATED_CLOCK", "all"),
                    help="all: /clock before every replayed message (default); keep: the launch's --clock")
-    p.add_argument("--anchor-gap", type=float, default=float(os.environ.get("GATED_ANCHOR_GAP", "0.04")),
+    p.add_argument("--anchor-gap", type=float, default=float(os.environ.get("GATED_ANCHOR_GAP", "0.0")),
                    help="wall seconds between the last other StreamPETR image and the anchor image")
     p.add_argument("--petr-cameras", default="8,6,10,7,9", help="StreamPETR input cameras (x2 launch order)")
     p.add_argument("--petr-anchors", default="8", help="StreamPETR anchor camera: it runs when this image arrives")
