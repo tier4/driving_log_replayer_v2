@@ -12,18 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
+import pytest
 import yaml
 
 # rosbag.py resolves the package share directory at import time.
 with patch("ament_index_python.packages.get_package_share_directory", return_value="/tmp"):  # noqa: S108
     from driving_log_replayer_v2.launch.rosbag import get_delay_before_play_rosbag
     from driving_log_replayer_v2.launch.rosbag import get_ready_publisher_topics
+    from driving_log_replayer_v2.launch.rosbag import get_rosbag_timestamp_offset
+    from driving_log_replayer_v2.launch.rosbag import playback_duration_until_last_ground_truth
     from driving_log_replayer_v2.launch.rosbag import user_defined_remap
 
 CONCAT_TOPIC = "/sensing/lidar/concatenated/pointcloud"
@@ -128,3 +132,90 @@ def test_get_delay_before_play_rosbag_ready(tmp_path: Path) -> None:
     )
     assert isinstance(action, Node)
     assert action.node_executable == "wait_for_autoware_ready.py"
+
+
+BAG_START_NS = 1_700_000_000_000_000_000
+BAG_DURATION_S = 60.0
+
+
+def _make_dataset(tmp_path: Path, sample_offsets_s: list[float]) -> Path:
+    """T4 dataset whose annotated frames are at the given seconds after the bag start."""
+    tmp_path.joinpath("annotation").mkdir()
+    samples = [
+        {"token": str(i), "timestamp": (BAG_START_NS + int(offset * 1e9)) // 1000}
+        for i, offset in enumerate(sample_offsets_s)
+    ]
+    tmp_path.joinpath("annotation", "sample.json").write_text(json.dumps(samples))
+    tmp_path.joinpath("input_bag").mkdir()
+    metadata = {
+        "rosbag2_bagfile_information": {
+            "starting_time": {"nanoseconds_since_epoch": BAG_START_NS},
+            "duration": {"nanoseconds": int(BAG_DURATION_S * 1e9)},
+        }
+    }
+    tmp_path.joinpath("input_bag", "metadata.yaml").write_text(yaml.safe_dump(metadata))
+    return tmp_path
+
+
+def _last_gt_conf(dataset: Path, margin: str | None = None) -> dict:
+    conf = {"t4_dataset_path": dataset.as_posix()}
+    if margin is not None:
+        conf["play_until_last_gt_margin"] = margin
+    return conf
+
+
+def test_playback_duration_until_last_ground_truth(tmp_path: Path) -> None:
+    # unordered samples: the last annotated frame is at 40.5 s
+    dataset = _make_dataset(tmp_path, [10.0, 40.5, 20.0])
+    duration = playback_duration_until_last_ground_truth(_last_gt_conf(dataset))
+    assert duration == pytest.approx(41.5)  # default margin 1.0 s
+    duration = playback_duration_until_last_ground_truth(_last_gt_conf(dataset, "3.0"))
+    assert duration == pytest.approx(43.5)
+
+
+def test_playback_duration_not_shorter_than_bag(tmp_path: Path) -> None:
+    # last frame + margin reaches the end of the bag: no cut
+    dataset = _make_dataset(tmp_path, [10.0, BAG_DURATION_S - 0.5])
+    assert playback_duration_until_last_ground_truth(_last_gt_conf(dataset)) is None
+
+
+def test_playback_duration_unreadable_dataset(tmp_path: Path) -> None:
+    assert playback_duration_until_last_ground_truth(_last_gt_conf(tmp_path)) is None
+    dataset = _make_dataset(tmp_path, [])  # no annotated frame
+    assert playback_duration_until_last_ground_truth(_last_gt_conf(dataset)) is None
+    dataset.joinpath("annotation", "sample.json").write_text("not json")
+    assert playback_duration_until_last_ground_truth(_last_gt_conf(dataset)) is None
+
+
+def _offset_context(
+    dataset: Path, play_until_last_gt: str | None, time_offset: str
+) -> SimpleNamespace:
+    conf = {"t4_dataset_path": dataset.as_posix(), "time_offset": time_offset, "play_rate": "1.0"}
+    if play_until_last_gt is not None:
+        conf["play_until_last_gt"] = play_until_last_gt
+    return SimpleNamespace(launch_configurations=conf)
+
+
+def test_get_rosbag_timestamp_offset_play_until_last_gt(tmp_path: Path) -> None:
+    dataset = _make_dataset(tmp_path, [10.0, 40.5])
+    play_cmd = get_rosbag_timestamp_offset(
+        ["ros2", "bag", "play"], _offset_context(dataset, "true", "{}")
+    )
+    assert play_cmd == ["ros2", "bag", "play", "--playback-duration", "41.500"]
+
+
+def test_get_rosbag_timestamp_offset_default_unchanged(tmp_path: Path) -> None:
+    dataset = _make_dataset(tmp_path, [10.0, 40.5])
+    for flag in (None, "false"):
+        play_cmd = get_rosbag_timestamp_offset(
+            ["ros2", "bag", "play"], _offset_context(dataset, flag, "{}")
+        )
+        assert play_cmd == ["ros2", "bag", "play"]
+
+
+def test_get_rosbag_timestamp_offset_time_offset_has_priority(tmp_path: Path) -> None:
+    # the scenario's time_offset keeps its own start/duration handling
+    dataset = _make_dataset(tmp_path, [10.0, 40.5])
+    context = _offset_context(dataset, "true", json.dumps({"start": 5.0}))
+    play_cmd = get_rosbag_timestamp_offset(["ros2", "bag", "play"], context)
+    assert play_cmd == ["ros2", "bag", "play", "--start-offset", "5.0"]
