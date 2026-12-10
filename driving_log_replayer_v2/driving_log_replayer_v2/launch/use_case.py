@@ -249,6 +249,36 @@ def launch_collision_detector(context: LaunchContext) -> list:
     ]
 
 
+STREAMPETR_CAMERAS = (6, 7, 8, 9, 10)
+
+
+def streampetr_input_topics(bag_topics: set[str]) -> dict[str, str]:
+    """
+    Return the image and camera_info topics StreamPETR reads in a replay.
+
+    A replay has no camera driver: images and camera_info come from the bag under their recorded
+    names. The vehicle launch may default to an image resized on the camera ECU
+    (image_resized), which only bags recorded with that setup contain. Use the resized pair when
+    the bag has it for every StreamPETR camera, the full-size pair otherwise, so that StreamPETR
+    is never left waiting for a camera_info that the bag does not provide.
+    """
+    resized = all(
+        f"/sensing/camera/camera{k}/image_resized/camera_info" in bag_topics
+        and any(
+            topic.startswith(f"/sensing/camera/camera{k}/image_resized")
+            and not topic.endswith("/camera_info")
+            for topic in bag_topics
+        )
+        for k in STREAMPETR_CAMERAS
+    )
+    if resized:
+        return {
+            "input_image_topic": "image_resized",
+            "input_camera_info_topic": "image_resized/camera_info",
+        }
+    return {"input_image_topic": "image_raw", "input_camera_info_topic": "camera_info"}
+
+
 def launch_optional_nodes(context: LaunchContext) -> list:
     nodes_list = context.launch_configurations["with_optional_nodes"].split(",")
     optional_nodes = []
@@ -266,6 +296,12 @@ def launch_optional_nodes(context: LaunchContext) -> list:
         optional_nodes.append(
             IncludeLaunchDescription(
                 AnyLaunchDescriptionSource(detector_launch_file.as_posix()),
+                # Launch files that do not declare these arguments ignore them.
+                launch_arguments=streampetr_input_topics(
+                    RosbagReader(
+                        context.launch_configurations["input_bag"], []
+                    ).get_all_topic_names()
+                ).items(),
             )
         )
     if "control_validator" in nodes_list:

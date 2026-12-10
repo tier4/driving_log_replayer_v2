@@ -45,6 +45,10 @@ class RosbagReader:
     def get_topic_name2type(self) -> dict[str, Any]:
         return self._topic_name2type
 
+    def get_all_topic_names(self) -> set[str]:
+        """Return the name of every topic in the bag, whatever topic_list was given."""
+        return {topic.name for topic in self._reader.get_all_topics_and_types()}
+
     def read_first_messages(self) -> list[tuple[str, Any, int]]:
         """Return the first message per topic in topic_list."""
         self._reader.set_filter(StorageFilter(topics=list(self._topic_list)))
