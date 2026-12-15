@@ -207,6 +207,6 @@ def evaluator_main(func: Callable) -> Callable:
         executor.add_node(evaluator)
         executor.spin()
         evaluator.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
     return wrapper
