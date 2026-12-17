@@ -1,0 +1,5 @@
+# Constraints for the pip installs that rosdep runs in colcon-test (jazzy).
+# scikit-learn 1.10 (pulled in by nuscenes-devkit) needs scipy>=1.12, but Ubuntu 24.04 ships
+# python3-scipy 1.11.4 from apt and pip cannot uninstall it ("installed by debian").
+# Remove when the base image has scipy>=1.12 or the dependency no longer pulls scikit-learn.
+scikit-learn<1.10
