@@ -2,8 +2,8 @@
 Changelog for package driving_log_replayer
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+3.19.5 (2026-12-17)
+-------------------
 * fix(post_process): fail the case when the post process raises (`#468 <https://github.com/tier4/driving_log_replayer_v2/issues/468>`_)
   Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 * Contributors: lei.gu
