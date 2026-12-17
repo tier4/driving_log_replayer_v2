@@ -59,7 +59,7 @@ def test_append_creates_missing_file(tmp_path: Path) -> None:
     assert json.loads(path.read_text())["Result"]["Success"] is False
 
 
-def test_evaluate_error_is_marked_and_reraised(tmp_path: Path) -> None:
+def test_evaluate_error_is_marked_and_raised_again(tmp_path: Path) -> None:
     post_process = _load_launch("post_process.launch.py")
     path = tmp_path / "result.jsonl"
     path.write_text(_passing_line() + "\n")
