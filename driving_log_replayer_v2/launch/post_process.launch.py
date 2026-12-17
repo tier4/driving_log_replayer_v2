@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from os.path import expandvars
 from pathlib import Path
@@ -35,10 +36,22 @@ from driving_log_replayer_v2.launch.argument import ensure_arg_compatibility
 from driving_log_replayer_v2.launch.argument import get_launch_arguments
 from driving_log_replayer_v2.perception.runner import evaluate as evaluate_perception
 from driving_log_replayer_v2.perception_fp.runner import evaluate as evaluate_perception_fp
+from driving_log_replayer_v2.result import append_post_process_error
 from driving_log_replayer_v2.result import MultiResultEditor
 from driving_log_replayer_v2.result import ResultAnalyzer
 from driving_log_replayer_v2.rosbag import create_metadata_yaml
 from driving_log_replayer_v2.traffic_light.runner import evaluate as evaluate_traffic_light
+
+
+def _evaluate_or_mark_failed(
+    result_jsonl_path: str, evaluate: Callable[..., None], *args: str
+) -> None:
+    """Run a use case's evaluation; on error, append a failed result line and re-raise."""
+    try:
+        evaluate(*args)
+    except Exception as e:
+        append_post_process_error(result_jsonl_path, e)
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +114,9 @@ def perception() -> ProcessInfo:
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
-        evaluate_perception(
+        _evaluate_or_mark_failed(
+            conf["result_jsonl_path"],
+            evaluate_perception,
             conf["scenario_path"],
             conf["result_bag_path"],
             conf["t4_dataset_path"],
@@ -141,7 +156,9 @@ def perception_fp() -> ProcessInfo:
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
-        evaluate_perception_fp(
+        _evaluate_or_mark_failed(
+            conf["result_jsonl_path"],
+            evaluate_perception_fp,
             conf["scenario_path"],
             conf["result_bag_path"],
             conf["t4_dataset_path"],
@@ -174,7 +191,9 @@ def ground_segmentation() -> ProcessInfo:
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
-        evaluate_ground_segmentation(
+        _evaluate_or_mark_failed(
+            conf["result_jsonl_path"],
+            evaluate_ground_segmentation,
             conf["scenario_path"],
             conf["result_bag_path"],
             conf["t4_dataset_path"],
@@ -206,7 +225,9 @@ def traffic_light() -> ProcessInfo:
 
         absolute_result_jsonl_path = Path(expandvars(conf["result_jsonl_path"]))
         absolute_result_jsonl_path.unlink()
-        evaluate_traffic_light(
+        _evaluate_or_mark_failed(
+            conf["result_jsonl_path"],
+            evaluate_traffic_light,
             conf["scenario_path"],
             conf["result_bag_path"],
             conf["t4_dataset_path"],

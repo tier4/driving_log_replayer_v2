@@ -19,6 +19,7 @@ from launch.actions import LogInfo
 from launch.actions import OpaqueFunction
 from launch.actions import RegisterEventHandler
 from launch.event_handlers import OnProcessExit
+from launch.events.process import ProcessExited
 
 from driving_log_replayer_v2.launch.argument import ensure_arg_compatibility
 from driving_log_replayer_v2.launch.argument import get_launch_arguments
@@ -31,6 +32,18 @@ def parse_launch_arguments(context: LaunchContext) -> list:
         if v != "" and v is not None:
             launch_args.append(f"{k}:={v}")
     return launch_args
+
+
+def fail_on_post_process_error(event: ProcessExited, _context: LaunchContext) -> None:
+    """
+    Make the whole launch exit non-zero when the post process (scoring) failed.
+
+    The child launches run as separate processes, so without this the top-level launch exits 0
+    even when scoring died, and a caller cannot tell a finished case from a crashed one.
+    """
+    if event.returncode != 0:
+        msg = f"post_process exited with code {event.returncode}: the evaluation did not finish"
+        raise RuntimeError(msg)
 
 
 def launch_setup(context: LaunchContext) -> list:
@@ -58,9 +71,12 @@ def launch_setup(context: LaunchContext) -> list:
             on_exit=[LogInfo(msg="Simulation done. start Post-process"), post_process],
         )
     )
+    fail_on_post_process_exit = RegisterEventHandler(
+        OnProcessExit(target_action=post_process, on_exit=fail_on_post_process_error)
+    )
     log_args = LogInfo(msg=f"{arguments=}")
 
-    return [log_args, pre_process, start_simulation, start_post_process]
+    return [log_args, pre_process, start_simulation, start_post_process, fail_on_post_process_exit]
 
 
 def generate_launch_description() -> LaunchDescription:

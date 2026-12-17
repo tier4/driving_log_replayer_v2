@@ -279,14 +279,24 @@ class Runner(ABC):
 
     def evaluate(self) -> None:
         """Evaluate rosbag frame by frame."""
-        for topic_name, msg, subscribed_timestamp_nanosec in self._rosbag_manager.read_messages():
-            frame_result: FrameResult = self._evaluate_frame(
-                topic_name, msg, subscribed_timestamp_nanosec
-            )
-            if topic_name in self._degradation_topics:
-                header = get_header(msg)
-                self._write_result(frame_result, header, subscribed_timestamp_nanosec)
-        self._evaluate_on_post_process()
+        try:
+            for (
+                topic_name,
+                msg,
+                subscribed_timestamp_nanosec,
+            ) in self._rosbag_manager.read_messages():
+                frame_result: FrameResult = self._evaluate_frame(
+                    topic_name, msg, subscribed_timestamp_nanosec
+                )
+                if topic_name in self._degradation_topics:
+                    header = get_header(msg)
+                    self._write_result(frame_result, header, subscribed_timestamp_nanosec)
+            self._evaluate_on_post_process()
+        except BaseException:
+            # Flush and close the result files now: a still-open writer would flush its buffer
+            # later at its own offset and overwrite a failure line appended by the caller.
+            self._close()
+            raise
         self._close()
         self._merge_results()
         if self._enable_analysis == "true":
