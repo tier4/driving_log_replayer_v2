@@ -1,5 +1,13 @@
 # Release Notes
 
+## Version 3.19.5
+
+Minor Tweak
+
+| Module   | Feature      | Brief summary                              | Pull request                                                      | Contributor                       |
+| -------- | ------------ | ------------------------------------------ | ----------------------------------------------------------------- | --------------------------------- |
+| `common` | post_process | fail the case when the post process raises | [#468](https://github.com/tier4/driving_log_replayer_v2/pull/468) | [ogrex](https://github.com/ogrex) |
+
 ## Version 3.19.4
 
 Minor Tweak
