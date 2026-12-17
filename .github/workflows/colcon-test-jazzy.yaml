@@ -46,6 +46,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Constrain pip packages installed by rosdep
+        run: echo "PIP_CONSTRAINT=${GITHUB_WORKSPACE}/.github/pip-constraints-jazzy.txt" >> "${GITHUB_ENV}"
+
       - name: Search packages in this repository
         id: list_packages
         run: |
