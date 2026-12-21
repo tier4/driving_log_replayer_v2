@@ -20,6 +20,7 @@ import logging
 from os.path import expandvars
 from pathlib import Path
 import pickle
+from typing import Any
 from typing import TYPE_CHECKING
 
 from perception_eval.common import DynamicObject
@@ -44,6 +45,72 @@ if TYPE_CHECKING:
     from driving_log_replayer_v2.perception.runner import PerceptionEvalData
     from driving_log_replayer_v2.post_process.evaluation_manager import IgnoreFrames
     from driving_log_replayer_v2.post_process.runner import ConvertedData
+
+
+#: Set to a list by the runner in parallel-scoring mode: (manager, add_frame_result kwargs) per
+#: frame, in reading order. None = evaluate every frame immediately (the normal path).
+DEFERRED_FRAMES: list | None = None
+
+
+class PendingGroundTruth:
+    """
+    Ground truth frame of a deferred frame, interpolated later by the scoring worker.
+
+    `predict` repeats the frame search of perception_eval's `get_interpolated_now_frame` (default
+    threshold 75 ms) without the interpolation: the result has the `frame_name` and `unix_time`
+    the interpolated frame will have, or is None when no ground truth is available.
+    """
+
+    THRESHOLD_MIN_TIME = 75000
+
+    __slots__ = ("frame_name", "query_time", "unix_time")
+
+    def __init__(self, frame_name: str, unix_time: int, query_time: int) -> None:
+        self.frame_name = frame_name
+        self.unix_time = unix_time
+        self.query_time = query_time
+
+    @classmethod
+    def predict(cls, ground_truth_frames: list, unix_time: int) -> PendingGroundTruth | None:
+        before_frame = after_frame = None
+        dt_before = dt_after = 0
+        for ground_truth_frame in ground_truth_frames:
+            diff_time = unix_time - ground_truth_frame.unix_time
+            if diff_time >= 0:
+                before_frame, dt_before = ground_truth_frame, diff_time
+            else:
+                after_frame, dt_after = ground_truth_frame, -diff_time
+            if before_frame is not None and after_frame is not None:
+                break
+        if dt_before > cls.THRESHOLD_MIN_TIME:
+            before_frame = None
+        if dt_after > cls.THRESHOLD_MIN_TIME:
+            after_frame = None
+        if before_frame is None and after_frame is None:
+            return None
+        if before_frame is not None and after_frame is not None:
+            return cls(before_frame.frame_name, unix_time, unix_time)  # interpolated
+        frame = before_frame if before_frame is not None else after_frame
+        return cls(frame.frame_name, frame.unix_time, unix_time)
+
+    def resolve(self, manager: Any) -> Any:
+        """Worker: the real (interpolated) ground truth frame."""
+        frame = manager.get_ground_truth_now_frame(self.query_time, interpolate_ground_truth=True)
+        if (
+            frame is None
+            or frame.frame_name != self.frame_name
+            or frame.unix_time != self.unix_time
+        ):
+            msg = f"ground truth prediction differs: {self.frame_name}/{self.unix_time} vs {frame}"
+            raise RuntimeError(msg)
+        return frame
+
+
+class PendingFrame:
+    """Placeholder for a frame result computed later by a scoring worker (index into DEFERRED_FRAMES)."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
 
 
 class PerceptionInvalidReason(InvalidReason):
@@ -159,19 +226,30 @@ class PerceptionEvaluator(Evaluator):
     ) -> FrameResult:
         # skip evaluation if data conversion fails
         data: PerceptionEvalData = converted_data.data
-        if not (
-            isinstance(data.estimated_objects, list)
-            and all(isinstance(obj, DynamicObject) for obj in data.estimated_objects)
-        ):
+        estimated_objects = data.estimated_objects
+        # NOTE: A callable is the conversion deferred by the runner. It is called only after ground
+        #       truth is found, because the objects of a frame without ground truth are not used.
+        is_deferred = callable(estimated_objects)
+        if not is_deferred and not self.__is_valid_estimated_objects(estimated_objects):
             self.__logger.warning(
                 "Estimated objects is invalid for timestamp: %s", converted_data.header_timestamp
             )
             return self.__skip_frame(PerceptionInvalidReason.INVALID_ESTIMATED_OBJECTS)
 
-        ground_truth_now_frame = self.__evaluator.get_ground_truth_now_frame(
-            converted_data.header_timestamp,
-            interpolate_ground_truth=data.interpolation,
+        defer = (
+            DEFERRED_FRAMES is not None and self.__evaluator.metrics_config.tracking_config is None
         )
+        if defer and data.interpolation:
+            # Parallel scoring: the interpolation runs in the worker; here only the frame it will
+            # come from is looked up (the worker checks that the real frame agrees).
+            ground_truth_now_frame = PendingGroundTruth.predict(
+                self.__evaluator.ground_truth_frames, converted_data.header_timestamp
+            )
+        else:
+            ground_truth_now_frame = self.__evaluator.get_ground_truth_now_frame(
+                converted_data.header_timestamp,
+                interpolate_ground_truth=data.interpolation,
+            )
 
         if ground_truth_now_frame is None:
             self.__logger.warning(
@@ -179,13 +257,31 @@ class PerceptionEvaluator(Evaluator):
             )
             return self.__skip_frame(PerceptionInvalidReason.NO_GROUND_TRUTH)
 
-        frame_result: PerceptionFrameResult = self.__evaluator.add_frame_result(
-            unix_time=converted_data.header_timestamp,
-            ground_truth_now_frame=ground_truth_now_frame,
-            estimated_objects=data.estimated_objects,
-            critical_object_filter_config=self.__critical_object_filter_config,
-            frame_pass_fail_config=self.__frame_pass_fail_config,
-        )
+        # In parallel scoring the conversion runs in the worker too: the only invalid case of a
+        # deferred conversion (invalid footprint) was already checked before it was deferred.
+        if is_deferred and not defer:
+            estimated_objects = estimated_objects()
+            if not self.__is_valid_estimated_objects(estimated_objects):
+                self.__logger.warning(
+                    "Estimated objects is invalid for timestamp: %s",
+                    converted_data.header_timestamp,
+                )
+                return self.__skip_frame(PerceptionInvalidReason.INVALID_ESTIMATED_OBJECTS)
+
+        add_kwargs = {
+            "unix_time": converted_data.header_timestamp,
+            "ground_truth_now_frame": ground_truth_now_frame,
+            "estimated_objects": estimated_objects,
+            "critical_object_filter_config": self.__critical_object_filter_config,
+            "frame_pass_fail_config": self.__frame_pass_fail_config,
+        }
+        if defer:
+            # Parallel scoring: matching and frame evaluation run later in worker processes.
+            # Without tracking metrics a frame result does not depend on the previous one.
+            frame_result = PendingFrame(len(DEFERRED_FRAMES))
+            DEFERRED_FRAMES.append((self.__evaluator, add_kwargs, self.__evaluation_topic))
+        else:
+            frame_result = self.__evaluator.add_frame_result(**add_kwargs)
 
         # NOTE: frame result is retained within `self.__evaluator` (i.e., it is also saved in the pkl).
         # However, it is not included in the results of criteria calculations or in metrics such as mAP calculated by `log`.
@@ -410,6 +506,13 @@ class PerceptionEvaluator(Evaluator):
             (evaluation_task == "detection" and self.__frame_id_str == "base_link")
             or (evaluation_task in ("tracking", "prediction") and self.__frame_id_str == "map")
             or (evaluation_task == "fp_validation" and self.__frame_id_str in ("base_link", "map"))
+        )
+
+    @staticmethod
+    def __is_valid_estimated_objects(estimated_objects: list[DynamicObject] | str) -> bool:
+        """Whether the conversion of the estimated objects succeeded."""
+        return isinstance(estimated_objects, list) and all(
+            isinstance(obj, DynamicObject) for obj in estimated_objects
         )
 
     def __skip_frame(self, invalid_reason: PerceptionInvalidReason) -> FrameResult:

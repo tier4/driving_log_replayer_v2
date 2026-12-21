@@ -18,6 +18,7 @@ from __future__ import annotations
 from abc import ABC
 from abc import abstractmethod
 from enum import Enum
+import inspect
 import logging
 from numbers import Number
 from typing import TYPE_CHECKING
@@ -186,6 +187,19 @@ class CriteriaMethod(Enum):
             "value must be NUM_TP, LABEL, METRICS_SCORE, or METRICS_SCORE_MAPH"
         )
         return cls.__members__[name]
+
+
+_METRICS_METHODS = (CriteriaMethod.METRICS_SCORE, CriteriaMethod.METRICS_SCORE_MAPH)
+
+#: perception_eval can filter a frame without re-evaluating its metrics
+_FILTER_SKIPS_METRICS = "evaluate_metrics" in inspect.signature(filter_frame_by_distance).parameters
+
+
+def _metrics_kwargs(evaluate_metrics: bool) -> dict[str, bool]:  # noqa: FBT001
+    """Pass `evaluate_metrics` only when it is False and perception_eval supports it."""
+    if evaluate_metrics or not _FILTER_SKIPS_METRICS:
+        return {}
+    return {"evaluate_metrics": False}
 
 
 class CriteriaMethodImpl(ABC):
@@ -491,7 +505,9 @@ class CriteriaFilter:
         """
         return self.distance_range is None and self.region is None
 
-    def filter_frame_result(self, frame: PerceptionFrameResult) -> PerceptionFrameResult:
+    def filter_frame_result(
+        self, frame: PerceptionFrameResult, *, evaluate_metrics: bool = True
+    ) -> PerceptionFrameResult:
         """
         Filter PerceptionFrameResult by distance range.
 
@@ -510,11 +526,15 @@ class CriteriaFilter:
             return frame
         if self.distance_range is not None:
             min_distance, max_distance = self.distance_range
-            return filter_frame_by_distance(frame, min_distance, max_distance)
+            return filter_frame_by_distance(
+                frame, min_distance, max_distance, **_metrics_kwargs(evaluate_metrics)
+            )
         if self.region is not None:
             x_position: tuple[Number, Number] = self.region.x_position
             y_position: tuple[Number, Number] = self.region.y_position
-            return filter_frame_by_region(frame, x_position, y_position)
+            return filter_frame_by_region(
+                frame, x_position, y_position, **_metrics_kwargs(evaluate_metrics)
+            )
         error_msg = "only select one filter condition"
         raise ValueError(error_msg)
 
@@ -658,7 +678,12 @@ class PerceptionCriteria:
                 - PerceptionFrameResult: Filtered frame result.
 
         """
-        ret_frame = self.criteria_filter.filter_frame_result(frame)
+        # The filtered frame's metrics are read only by the metrics methods; the other methods and
+        # the callers read its pass/fail result, so the metrics are not re-evaluated for them.
+        ret_frame = self.criteria_filter.filter_frame_result(
+            frame,
+            evaluate_metrics=any(method.name in _METRICS_METHODS for method in self.methods),
+        )
 
         result: SuccessFail = SuccessFail.SUCCESS
 

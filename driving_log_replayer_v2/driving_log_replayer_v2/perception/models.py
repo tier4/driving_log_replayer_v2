@@ -178,10 +178,32 @@ class Perception(EvaluationItem):
             filters=self.condition.Filter,
         )
 
-    def set_frame(self, frame: PerceptionFrameResult) -> dict:
-        frame_success = "Fail"
+    def compute(self, frame: PerceptionFrameResult) -> tuple:
+        """
+        Evaluate one frame against this criterion without touching the running counters.
+
+        This is the expensive part (distance filtering and re-evaluation of the frame); it
+        depends only on `frame`, so it can run in a worker process. `set_frame` does the cheap,
+        order-dependent counting.
+        """
         # ret_frame might be filtered frame result or original frame result.
         result, scores, ret_frame = self.criteria.get_result(frame)
+        if result is None:
+            return None, None, None, None
+        return (
+            result,
+            scores,
+            summarize_pass_fail_result(ret_frame.pass_fail_result),
+            FrameDescriptionWriter.extract_pass_fail_objects_description(
+                ret_frame.pass_fail_result,
+            ),
+        )
+
+    def set_frame(self, frame: PerceptionFrameResult, precomputed: tuple | None = None) -> dict:
+        frame_success = "Fail"
+        result, scores, info, objects = (
+            precomputed if precomputed is not None else self.compute(frame)
+        )
 
         if result is None:
             self.no_gt_no_obj += 1
@@ -197,12 +219,10 @@ class Perception(EvaluationItem):
         return {
             "PassFail": {
                 "Result": {"Total": self.success_str(), "Frame": frame_success},
-                "Info": summarize_pass_fail_result(ret_frame.pass_fail_result),
+                "Info": info,
             },
             "Scores": scores,
-            "Objects": FrameDescriptionWriter.extract_pass_fail_objects_description(
-                ret_frame.pass_fail_result,
-            ),
+            "Objects": objects,
         }
 
 
@@ -229,19 +249,26 @@ class PerceptionResult(ResultBase):
         self._summary = ", ".join(all_summary)
         self._success = all(all_success)
 
+    def compute(self, frame: PerceptionFrameResult) -> list[tuple]:
+        """Return the per-criterion results of `frame` (see `Perception.compute`)."""
+        return [criterion.compute(frame) for criterion in self.__perception_criterion]
+
     def set_frame(
         self,
         frame: PerceptionFrameResult,
         skip: int,
         map_to_baselink: dict,
+        precomputed: list[tuple] | None = None,
     ) -> None:
         self._frame = {
             "Ego": {"TransformStamped": map_to_baselink},
             "FrameName": frame.frame_name,
             "FrameSkip": skip,
         }
-        for criterion in self.__perception_criterion:
-            self._frame[criterion.name] = criterion.set_frame(frame)
+        for i, criterion in enumerate(self.__perception_criterion):
+            self._frame[criterion.name] = criterion.set_frame(
+                frame, None if precomputed is None else precomputed[i]
+            )
         self.update()
 
     def set_info_frame(self, msg: str | dict | None, skip: int) -> None:

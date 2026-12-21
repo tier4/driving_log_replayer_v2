@@ -167,6 +167,46 @@ def test_skip_reason_is_reported_for_every_skip() -> None:
     }
 
 
+def test_deferred_conversion_is_called_only_when_ground_truth_is_found() -> None:
+    """A callable `estimated_objects` gives the same results, but is not called without ground truth."""
+    evaluator, inner_evaluator = create_evaluator(parse_ignore_frames("1"))
+    num_calls = 0
+
+    def convert() -> list:
+        nonlocal num_calls
+        num_calls += 1
+        return []
+
+    def create_deferred_data(frame_index: int) -> SimpleNamespace:
+        converted_data = create_converted_data(frame_index)
+        converted_data.data.estimated_objects = convert
+        return converted_data
+
+    no_gt = evaluator.evaluate_frame(create_deferred_data(99))
+    assert num_calls == 0
+    valid = evaluator.evaluate_frame(create_deferred_data(0))
+    ignored = evaluator.evaluate_frame(create_deferred_data(1))
+    assert num_calls == 2  # noqa: PLR2004
+
+    assert no_gt.invalid_reason == PerceptionInvalidReason.NO_GROUND_TRUTH
+    assert valid.is_valid
+    assert ignored.invalid_reason == PerceptionInvalidReason.IGNORED_FRAME
+    assert [result.skip_counter for result in (no_gt, valid, ignored)] == [1, 1, 2]
+    assert inner_evaluator.added_frame_names == ["0", "1"]
+
+
+def test_deferred_conversion_failure_is_reported_as_invalid_estimated_objects() -> None:
+    evaluator, inner_evaluator = create_evaluator(parse_ignore_frames(""))
+
+    converted_data = create_converted_data(0)
+    converted_data.data.estimated_objects = lambda: "Unexpected footprint length"
+    result = evaluator.evaluate_frame(converted_data)
+
+    assert result.invalid_reason == PerceptionInvalidReason.INVALID_ESTIMATED_OBJECTS
+    assert result.skip_counter == 1
+    assert inner_evaluator.added_frame_names == []
+
+
 def test_frame_coverage_reports_the_scored_denominator() -> None:
     evaluator, _ = create_evaluator(IgnoreFrames(), num_gt_frames=5)
 
