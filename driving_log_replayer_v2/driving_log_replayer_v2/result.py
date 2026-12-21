@@ -195,6 +195,38 @@ class ResultWriter:
         }
 
 
+def append_post_process_error(result_jsonl_path: str, error: BaseException) -> dict:
+    """
+    Append a failed result line to result.jsonl when the post process (scoring) raises.
+
+    Results are written frame by frame, so a post process that stops half-way leaves a normal
+    looking last line built from the frames scored so far, and a reader that takes the last line
+    as the verdict would report the case as passed. This line makes the last line a failure.
+
+    Args:
+        result_jsonl_path (str): Path to the result jsonl file (created if it does not exist).
+        error (BaseException): The error raised by the post process.
+
+    Returns:
+        dict: The appended record.
+
+    """
+    system_time = Clock(clock_type=ClockType.SYSTEM_TIME).now()
+    record = {
+        "Result": {
+            "Success": False,
+            "Summary": f"PostProcessError: {type(error).__name__}: {error}",
+        },
+        "Stamp": {"System": system_time.nanoseconds / pow(10, 9)},
+        "Frame": {},
+    }
+    path = Path(expandvars(result_jsonl_path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(record, ignore_nan=True) + "\n")
+    return record
+
+
 class PickleWriter:
     def __init__(self, out_pkl_path: str, write_object: Any) -> None:
         with Path(expandvars(out_pkl_path)).open("wb") as pkl_file:
