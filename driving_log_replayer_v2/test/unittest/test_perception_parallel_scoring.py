@@ -407,3 +407,32 @@ def test_cache_is_used_only_for_identical_bytes_and_namespace(
     _store_cache(other, "another-run", {_message_data(hit): _marked_entry(hit)})
     *_, frames = _run_with_cache(monkeypatch, other)
     assert "FROM-CACHE" not in {f.frame_name for f in frames}
+
+
+def test_parallel_scoring_closes_the_writers_when_scoring_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure line appended by the caller must not be overwritten by a writer left open."""
+    closed: list[str] = []
+    runner = perception_runner.PerceptionRunner.__new__(perception_runner.PerceptionRunner)
+    runner._use_cases = {  # noqa: SLF001
+        "perception": SimpleNamespace(
+            result_writer=SimpleNamespace(close=lambda: closed.append("result_writer"))
+        )
+    }
+    runner._rosbag_manager = SimpleNamespace(  # noqa: SLF001
+        read_messages=lambda: iter(()), close_writer=lambda: closed.append("bag_writer")
+    )
+    runner._score_workers = 2  # noqa: SLF001
+    runner._degradation_topics = []  # noqa: SLF001
+    monkeypatch.setenv("DLR2_SCORE_LAZY", "off")
+    monkeypatch.setattr(runner, "_flush_tail_ignore_buffer", lambda: None)
+
+    def crash(_pending: list) -> None:
+        msg = "need at least one array to stack"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(runner, "_resolve_deferred_frames", crash)
+    with pytest.raises(ValueError, match="stack"):
+        runner.evaluate()
+    assert closed == ["result_writer", "bag_writer"]

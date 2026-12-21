@@ -389,38 +389,48 @@ class PerceptionRunner(Runner):
         if self._score_workers <= 1:
             super().evaluate()
             return
-        self._deferred_writes = []
-        perception_evaluator.DEFERRED_FRAMES = []
-        if os.environ.get("DLR2_SCORE_LAZY", "on") != "off" and not self.is_planning_factor():
-            self._rosbag_manager.check_lazy_topics(
-                [
-                    topic
-                    for use_case in self._use_cases.values()
-                    for topic in use_case.evaluation_manager.get_evaluation_topics()
-                    if self._rosbag_manager.topic_type(topic) in _LAZY_TYPES
-                ],
-                eval_conversions.find_invalid_footprint,
-                self._score_workers,
-            )
         try:
-            for (
-                topic_name,
-                msg,
-                subscribed_timestamp_nanosec,
-            ) in self._rosbag_manager.read_messages():
-                frame_result = self._evaluate_frame(topic_name, msg, subscribed_timestamp_nanosec)
-                if topic_name in self._degradation_topics:
-                    self._write_result(frame_result, get_header(msg), subscribed_timestamp_nanosec)
-            self._flush_tail_ignore_buffer()
-            pending, perception_evaluator.DEFERRED_FRAMES = (
-                perception_evaluator.DEFERRED_FRAMES,
-                None,
-            )
-        finally:
-            perception_evaluator.DEFERRED_FRAMES = None
-        self._resolve_deferred_frames(pending)
-        self._replay_deferred_writes()
-        self._evaluate_on_post_process()
+            self._deferred_writes = []
+            perception_evaluator.DEFERRED_FRAMES = []
+            if os.environ.get("DLR2_SCORE_LAZY", "on") != "off" and not self.is_planning_factor():
+                self._rosbag_manager.check_lazy_topics(
+                    [
+                        topic
+                        for use_case in self._use_cases.values()
+                        for topic in use_case.evaluation_manager.get_evaluation_topics()
+                        if self._rosbag_manager.topic_type(topic) in _LAZY_TYPES
+                    ],
+                    eval_conversions.find_invalid_footprint,
+                    self._score_workers,
+                )
+            try:
+                for (
+                    topic_name,
+                    msg,
+                    subscribed_timestamp_nanosec,
+                ) in self._rosbag_manager.read_messages():
+                    frame_result = self._evaluate_frame(
+                        topic_name, msg, subscribed_timestamp_nanosec
+                    )
+                    if topic_name in self._degradation_topics:
+                        self._write_result(
+                            frame_result, get_header(msg), subscribed_timestamp_nanosec
+                        )
+                self._flush_tail_ignore_buffer()
+                pending, perception_evaluator.DEFERRED_FRAMES = (
+                    perception_evaluator.DEFERRED_FRAMES,
+                    None,
+                )
+            finally:
+                perception_evaluator.DEFERRED_FRAMES = None
+            self._resolve_deferred_frames(pending)
+            self._replay_deferred_writes()
+            self._evaluate_on_post_process()
+        except BaseException:
+            # As in Runner.evaluate: close the result files before the caller appends its
+            # failure line, or a writer still open would overwrite that line when it flushes.
+            self._close()
+            raise
         self._close()
         self._merge_results()
         if self._enable_analysis == "true":
