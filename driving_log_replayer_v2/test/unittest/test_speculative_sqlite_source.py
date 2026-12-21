@@ -56,7 +56,7 @@ needs_metadata_io = pytest.mark.skipif(
 @cache
 def _objects(i: int) -> bytes:
     # One serialization per message: on Humble the two padding bytes after frame_id are not
-    # initialised, so serializing the same message twice can give different bytes.
+    # set, so serializing the same message twice can give different bytes.
     msg = DetectedObjects(header=Header(stamp=Time(sec=1, nanosec=i), frame_id="base_link"))
     return serialize_message(msg)
 
