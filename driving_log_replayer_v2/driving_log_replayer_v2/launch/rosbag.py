@@ -28,6 +28,10 @@ import yaml
 
 from driving_log_replayer_v2.launch.profile import build_record_topic_regex
 from driving_log_replayer_v2.launch.profile import load_publish_remap_topics
+from driving_log_replayer_v2.launch.video_decoder import check_decoder_package
+from driving_log_replayer_v2.launch.video_decoder import create_decoder_nodes
+from driving_log_replayer_v2.launch.video_decoder import find_video_topics
+from driving_log_replayer_v2.rosbag import RosbagReader
 from driving_log_replayer_v2.shutdown_once import ShutdownOnce
 
 PACKAGE_SHARE = get_package_share_directory("driving_log_replayer_v2")
@@ -172,6 +176,18 @@ def launch_bag_player(
     remap_list.extend(user_defined_remap(conf))
     if len(remap_list) != 1:
         play_cmd.extend(remap_list)
+    # images recorded as video have to be decoded for Autoware
+    video_topics = (
+        find_video_topics(
+            RosbagReader(conf["input_bag"], []).get_all_topic_types(),
+            publish_list[1:],
+            remap_list[1:],
+        )
+        if conf["with_autoware"] == "true"
+        else []
+    )
+    if video_topics:
+        check_decoder_package()
     bag_player = (
         ExecuteProcess(
             cmd=play_cmd,
@@ -189,6 +205,7 @@ def launch_bag_player(
         cmd=["sleep", conf["play_delay"]], on_exit=[pre_task_player]
     )
     return [
+        *create_decoder_nodes(video_topics),
         delay_player_for_autoware,
         LogInfo(msg=f"remap_command is {remap_list}, topics_command is {publish_list}"),
     ]
