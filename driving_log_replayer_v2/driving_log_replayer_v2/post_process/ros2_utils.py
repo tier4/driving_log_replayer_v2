@@ -473,9 +473,19 @@ class RosBagManager:
             if allow_future_tf:
                 while pending:
                     p_topic_name, p_msg, p_subscribed_timestamp_nanosec = pending[0]
-                    if self._is_can_lookup_transform(get_header(p_msg).stamp):
+                    p_stamp = get_header(p_msg).stamp
+                    if self._is_can_lookup_transform(p_stamp):
                         pending.popleft()
                         yield p_topic_name, p_msg, p_subscribed_timestamp_nanosec
+                    elif self._is_transform_passed(p_stamp):
+                        # NOTE: A message stamped before the transforms in the buffer (e.g. one
+                        #       published before the first /tf of the bag) never gets its transform.
+                        #       Left at the head it would hold back every message behind it until
+                        #       the queue overflows, and all of them in a bag with fewer messages.
+                        self._logger.warning(
+                            "Transform is not available for a message older than the tf buffer. This message will be dropped."
+                        )
+                        pending.popleft()
                     else:
                         break
 
@@ -505,6 +515,26 @@ class RosBagManager:
         except TransformException:
             return False
         return True
+
+    def _is_transform_passed(self, stamp: Stamp) -> bool:
+        """
+        Check if the tf buffer has already passed the given timestamp.
+
+        A lookup that fails at a timestamp older than the latest transform in the buffer cannot
+        succeed later, because the following TF messages only extend the buffer forward.
+
+        Args:
+            stamp (Stamp): The timestamp to check.
+
+        Returns:
+            bool: True if the buffer holds a transform between map and base_link newer than the timestamp, False otherwise.
+
+        """
+        try:
+            latest = self._tf_buffer.get_latest_common_time("map", "base_link")
+        except TransformException:
+            return False
+        return stamp.sec * pow(10, 9) + stamp.nanosec < latest.nanoseconds
 
     def _append_processing_time_data(self, msg: MetricArray) -> None:
         """
