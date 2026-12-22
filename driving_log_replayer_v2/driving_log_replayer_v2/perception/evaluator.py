@@ -325,8 +325,8 @@ class PerceptionEvaluator(Evaluator):
         tail = frame_results[len(frame_results) - num_tail :]
         ignored_frame_names = [frame_result.frame_name for frame_result in tail]
         kept = []
-        for frame_result in head:
-            if int(frame_result.frame_name) in self.__ignore_frames:
+        for position, frame_result in enumerate(head, start=1):
+            if self.__ignore_frames.should_ignore(int(frame_result.frame_name), position):
                 ignored_frame_names.append(frame_result.frame_name)
             else:
                 kept.append(frame_result)
@@ -431,11 +431,14 @@ class PerceptionEvaluator(Evaluator):
         NOTE: the ignore decision in evaluate_frame() happens after add_frame_result(), so that the
         frame result is still retained in `frame_results` (and thus in the pkl) for inspection. This
         method removes them from the list used for metrics/analysis/coverage.
+
+        `frame_results` must still start at the first evaluated frame: every evaluated frame is
+        appended to it, so the 1-based index in the list is the position `first:N` counts.
         """
         return [
             frame_result
-            for frame_result in frame_results
-            if int(frame_result.frame_name) not in self.__ignore_frames
+            for position, frame_result in enumerate(frame_results, start=1)
+            if not self.__ignore_frames.should_ignore(int(frame_result.frame_name), position)
         ]
 
     def __ignore_tail_frames(

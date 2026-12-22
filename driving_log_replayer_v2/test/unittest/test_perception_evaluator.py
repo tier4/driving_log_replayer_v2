@@ -138,6 +138,23 @@ def test_first_n_ignores_by_position_not_by_frame_name() -> None:
     assert [result.is_valid for result in results] == [False, False, True, True]
     # ignored frames are still added (kept for the pkl); only their position matters, not frame_name
     assert inner_evaluator.added_frame_names == ["1", "2", "3", "4"]
+    # the same two frames are excluded from the set get_evaluation_results() scores
+    scored = _remove_ignored_frames(evaluator, inner_evaluator.frame_results)
+    assert [frame.frame_name for frame in scored] == ["3", "4"]
+
+
+def test_first_n_and_frame_names_are_both_removed_from_the_scored_frames() -> None:
+    """A frame ignored by position or by frame_name in the verdict is not scored afterwards either."""
+    evaluator, inner_evaluator = create_evaluator(parse_ignore_frames("first:2,4"), num_gt_frames=7)
+
+    # two estimates are bound to ground truth frame 1: first:2 covers positions, not frame names
+    frame_indices = [1, 1, 2, 3, 4, 5]
+    results = [evaluator.evaluate_frame(create_converted_data(i)) for i in frame_indices]
+
+    assert [result.is_valid for result in results] == [False, False, True, True, False, True]
+    scored = _remove_ignored_frames(evaluator, inner_evaluator.frame_results)
+    assert [frame.frame_name for frame in scored] == ["2", "3", "5"]
+    assert len(scored) == sum(result.is_valid for result in results)
 
 
 def test_skip_reason_is_reported_for_every_skip() -> None:
