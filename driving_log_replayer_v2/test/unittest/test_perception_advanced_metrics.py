@@ -477,6 +477,33 @@ def test_evaluator_writes_outputs_without_mutating_frame_results(
     assert (out_dir / advanced_metrics.SAMPLES_NAME).exists()
 
 
+def test_evaluator_leaves_out_the_first_n_frames_without_mutating_frame_results(
+    tmp_path: Path, fake_suite: type[FakeSuite]
+) -> None:
+    """first:N is applied by position, like the verdict does while the frames are streamed."""
+    evaluator, inner_evaluator = create_evaluator(
+        tmp_path, parse_ignore_frames("first:2,last:1"), [str(i) for i in range(3, 9)]
+    )
+    before = list(inner_evaluator.frame_results)
+
+    evaluator.write_advanced_detection_outputs()
+
+    assert inner_evaluator.frame_results == before
+    # "3" and "4" are ignored by first:2, "8" by last:1
+    assert [f.frame_name for f in fake_suite.instances[0].prepared_frames] == ["5", "6", "7"]
+
+    out_dir = tmp_path / "result_archive" / "perception.object_recognition.objects"
+    data = load_strict_report(out_dir)
+    assert data["status"] == "ok"
+    assert data["frames"] == {
+        "frame_results": 6,
+        "ignored": 3,
+        "evaluated": 3,
+        "skipped": 0,
+        "prepared": 3,
+    }
+
+
 def test_evaluator_writes_nothing_for_fp_validation_or_without_the_section(
     tmp_path: Path, fake_suite: type[FakeSuite]
 ) -> None:
