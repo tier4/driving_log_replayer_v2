@@ -17,12 +17,14 @@ from pathlib import Path
 from autoware_perception_msgs.msg import PredictedObjects
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TransformStamped
+import pytest
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions
 from rosbag2_py import SequentialWriter
 from rosbag2_py import StorageOptions
 from tf2_msgs.msg import TFMessage
 
+from driving_log_replayer_v2.post_process.ros2_utils import DroppedMessagesError
 from driving_log_replayer_v2.post_process.ros2_utils import get_topic_metadata
 from driving_log_replayer_v2.post_process.ros2_utils import RosBagManager
 
@@ -51,6 +53,11 @@ def _objects(nanosec: int) -> PredictedObjects:
 
 def _read_object_stamps(tmp_path: Path, messages: list[tuple[str, object]]) -> list[int]:
     """Write the messages to a bag in the given order and return the stamps `read_messages` yields."""
+    return _read(tmp_path, messages)[0]
+
+
+def _read(tmp_path: Path, messages: list[tuple[str, object]]) -> tuple[list[int], RosBagManager]:
+    """Write the messages to a bag in the given order, read it and return the stamps and the manager."""
     writer = SequentialWriter()
     writer.open(
         StorageOptions(uri=tmp_path.joinpath("bag").as_posix(), storage_id="sqlite3"),
@@ -75,7 +82,7 @@ def _read_object_stamps(tmp_path: Path, messages: list[tuple[str, object]]) -> l
         for _, msg, _ in manager.read_messages()
     ]
     manager.close_writer()
-    return stamps
+    return stamps, manager
 
 
 def test_read_messages_message_older_than_tf_does_not_block(tmp_path: Path) -> None:
@@ -124,3 +131,127 @@ def test_read_messages_message_older_than_tf_cache_does_not_block(tmp_path: Path
     messages.append((OBJECTS_TOPIC, _objects(start + 11 * SECOND + step)))
 
     assert _read_object_stamps(tmp_path, messages) == [start + 11 * SECOND + step]
+
+
+START = 100 * SECOND
+STEP = SECOND // 10
+
+
+def test_one_message_after_the_last_tf_is_accepted(tmp_path: Path) -> None:
+    # The usual end of a bag: the last message is stamped after the last /tf and remains.
+    messages: list[tuple[str, object]] = []
+    for i in range(20):
+        messages.append(("/tf", _tf(START + i * STEP)))
+        messages.append((OBJECTS_TOPIC, _objects(START + i * STEP)))
+    messages.append((OBJECTS_TOPIC, _objects(START + 20 * STEP)))
+
+    stamps, manager = _read(tmp_path, messages)
+
+    assert len(stamps) == 20  # noqa: PLR2004
+    assert manager.get_message_counts() == {
+        "Read": 21,
+        "Evaluated": 20,
+        "DroppedOnOverflow": 0,
+        "DroppedWithoutTransform": 0,
+        "Remaining": 1,
+    }
+    manager.raise_if_messages_dropped()
+
+
+def test_messages_before_the_first_tf_are_accepted(tmp_path: Path) -> None:
+    # The usual start of a bag: messages stamped before the first /tf can never be evaluated.
+    messages: list[tuple[str, object]] = [
+        (OBJECTS_TOPIC, _objects(START - 2 * STEP)),
+        (OBJECTS_TOPIC, _objects(START - STEP)),
+    ]
+    for i in range(20):
+        messages.append(("/tf", _tf(START + i * STEP)))
+        messages.append((OBJECTS_TOPIC, _objects(START + i * STEP)))
+
+    _, manager = _read(tmp_path, messages)
+
+    counts = manager.get_message_counts()
+    assert counts["Evaluated"] == 20  # noqa: PLR2004
+    assert counts["DroppedWithoutTransform"] == 2  # noqa: PLR2004
+    manager.raise_if_messages_dropped()
+
+
+def test_queue_overflow_is_an_error(tmp_path: Path) -> None:
+    # The /tf stops for longer than the queue can hold: the oldest messages are dropped although
+    # their transform arrives later.
+    num_overflow = 5
+    num_messages = RosBagManager.MAX_PENDING_MESSAGES + num_overflow
+    messages: list[tuple[str, object]] = [("/tf", _tf(START))]
+    messages.extend((OBJECTS_TOPIC, _objects(START + (i + 1) * STEP)) for i in range(num_messages))
+    messages.append(("/tf", _tf(START + (num_messages + 1) * STEP)))
+
+    stamps, manager = _read(tmp_path, messages)
+
+    assert len(stamps) == RosBagManager.MAX_PENDING_MESSAGES
+    assert manager.get_message_counts()["DroppedOnOverflow"] == num_overflow
+    with pytest.raises(DroppedMessagesError, match="dropped on queue overflow 5"):
+        manager.raise_if_messages_dropped()
+
+
+def test_more_remaining_messages_than_topics_is_an_error(tmp_path: Path) -> None:
+    # The /tf ends early: two messages of the only evaluation topic remain.
+    messages = [
+        ("/tf", _tf(START)),
+        (OBJECTS_TOPIC, _objects(START + STEP // 2)),
+        ("/tf", _tf(START + STEP)),
+        (OBJECTS_TOPIC, _objects(START + 2 * STEP)),
+        (OBJECTS_TOPIC, _objects(START + 3 * STEP)),
+    ]
+
+    stamps, manager = _read(tmp_path, messages)
+
+    assert stamps == [START + STEP // 2]
+    with pytest.raises(DroppedMessagesError, match=r"remaining at the end 2 \(up to 1 accepted\)"):
+        manager.raise_if_messages_dropped()
+
+
+def test_no_evaluated_message_is_an_error(tmp_path: Path) -> None:
+    # Every message is stamped before the first /tf: nothing is evaluated.
+    messages = [
+        (OBJECTS_TOPIC, _objects(START - 2 * STEP)),
+        (OBJECTS_TOPIC, _objects(START - STEP)),
+        ("/tf", _tf(START)),
+        ("/tf", _tf(START + STEP)),
+    ]
+
+    stamps, manager = _read(tmp_path, messages)
+
+    assert stamps == []
+    with pytest.raises(DroppedMessagesError, match="read 2, evaluated 0"):
+        manager.raise_if_messages_dropped()
+
+
+def test_bag_without_evaluation_message_is_not_a_dropped_message_error(tmp_path: Path) -> None:
+    _, manager = _read(tmp_path, [("/tf", _tf(START)), ("/tf", _tf(START + STEP))])
+
+    assert manager.get_message_counts()["Read"] == 0
+    manager.raise_if_messages_dropped()
+
+
+def test_perception_fails_the_case_after_the_results_are_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from driving_log_replayer_v2.perception import runner as perception_runner  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    class FakeRunner:
+        def __init__(self, *_: str) -> None:
+            pass
+
+        def evaluate(self) -> None:
+            calls.append("evaluate")
+
+        def raise_if_messages_dropped(self) -> None:
+            calls.append("raise_if_messages_dropped")
+            raise DroppedMessagesError
+
+    monkeypatch.setattr(perception_runner, "PerceptionRunner", FakeRunner)
+    with pytest.raises(DroppedMessagesError):
+        perception_runner.evaluate(*[""] * 16)
+    assert calls == ["evaluate", "raise_if_messages_dropped"]

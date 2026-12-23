@@ -496,6 +496,8 @@ def evaluate(
     )
 
     runner.evaluate()
+    # A result built from fewer frames than the rosbag holds looks normal, so fail the case.
+    runner.raise_if_messages_dropped()
 
 
 def parse_args() -> argparse.Namespace:
