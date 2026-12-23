@@ -170,6 +170,9 @@ class PerceptionScenario(Scenario):
 @dataclass
 class Perception(EvaluationItem):
     success: bool = True
+    # counted frames which hold at least one ground truth object after the criteria filter
+    gt_frames: int = 0
+    gt_frames_passed: int = 0
 
     def __post_init__(self) -> None:
         self.criteria = PerceptionCriteria(
@@ -191,6 +194,12 @@ class Perception(EvaluationItem):
             frame_success = "Success"
 
         self.total += 1
+        # A frame without ground truth in the filtered range is still counted above when it holds
+        # an estimated object. Report how many counted frames hold ground truth, the verdict is unchanged.
+        if ret_frame.pass_fail_result.get_num_gt() > 0:
+            self.gt_frames += 1
+            if result.is_success():
+                self.gt_frames_passed += 1
         self.success: bool = self.rate() >= self.condition.PassRate
         self.summary = f"{self.name} ({self.success_str()}): {self.passed} / {self.total} -> {self.rate():.2f}%"
 
@@ -203,7 +212,19 @@ class Perception(EvaluationItem):
             "Objects": FrameDescriptionWriter.extract_pass_fail_objects_description(
                 ret_frame.pass_fail_result,
             ),
+            "FramesWithGt": self.frames_with_gt(),
         }
+
+    def frames_with_gt(self) -> dict:
+        """
+        Return the counted frames which hold ground truth after the criteria filter.
+
+        Returns:
+            dict: `Total` is the number of counted frames with at least one ground truth object,
+                `Passed` is how many of them are Success. Both are cumulative, like the summary.
+
+        """
+        return {"Total": self.gt_frames, "Passed": self.gt_frames_passed}
 
 
 class PerceptionResult(ResultBase):
@@ -290,3 +311,6 @@ class PerceptionResult(ResultBase):
         self._frame = {"FinalScore": final_metrics}
         if frame_coverage is not None:
             self._frame.update(frame_coverage)
+        self._frame["FramesWithGt"] = {
+            criterion.name: criterion.frames_with_gt() for criterion in self.__perception_criterion
+        }

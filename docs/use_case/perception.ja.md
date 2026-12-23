@@ -293,6 +293,10 @@ perception では、シナリオに指定した条件で perception_eval が評�
         "Objects": {
           // 評価したobjectの情報 別途説明する
         }
+      },
+      "FramesWithGt": {
+        "Total": "ここまでにカウントされたフレームのうち、フィルタ後に真値が1つ以上存在するフレーム数",
+        "Passed": "そのうち Success のフレーム数"
       }
     },
     "criteria1": {
@@ -519,6 +523,26 @@ evaluation_taskがfp_validationの場合
   }
 }
 ```
+
+criteria 毎の真値ありフレーム数
+
+criteria のフィルタ後に真値が無く認識結果だけが存在するフレームも、criteria の総数にカウントされる(`num_gt_tp` では Success になる)。`FramesWithGt` は criteria 毎に、カウントされたフレームのうち真値が存在するフレーム数と、そのうち Success のフレーム数を出力する。各フレームと最終行に書かれ、`Result.Success` と `Result.Summary` は変更されない。
+
+```json
+{
+  "Frame": {
+    "FinalScore": {},
+    "FramesWithGt": {
+      "criteria0": {
+        "Total": "カウントされたフレームのうち真値が存在するフレーム数",
+        "Passed": "そのうち Success のフレーム数"
+      }
+    }
+  }
+}
+```
+
+`Total` が Summary の総数より大幅に少ない場合、その criteria の成功率の大半は真値の無いフレームによるものである。
 
 `Coverage` が想定より低い場合、dataset の真値フレームが一度も評価されていないことを意味する(真値の時刻に十分近いobjectのメッセージが無い場合など)。そのフレームの TP も FN もメトリクスに含まれない。
 

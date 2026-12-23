@@ -320,8 +320,9 @@ def test_perception_result_final_metrics(create_perception_result: PerceptionRes
     result = create_perception_result
 
     final_metrics = {"Score": {}, "Error": {}, "ConfusionMatrix": {}}
+    frames_with_gt = {"FramesWithGt": {"criteria_0": {"Total": 0, "Passed": 0}}}
     result.set_final_metrics(final_metrics)
-    assert result.frame == {"FinalScore": final_metrics}
+    assert result.frame == {"FinalScore": final_metrics, **frames_with_gt}
 
     frame_coverage = {
         "GtFrames": 320,
@@ -330,4 +331,80 @@ def test_perception_result_final_metrics(create_perception_result: PerceptionRes
         "SkipReasons": {"IGNORED_FRAME": 3, "NO_GROUND_TRUTH": 17},
     }
     result.set_final_metrics(final_metrics, frame_coverage)
-    assert result.frame == {"FinalScore": final_metrics, **frame_coverage}
+    assert result.frame == {"FinalScore": final_metrics, **frame_coverage, **frames_with_gt}
+
+
+@pytest.fixture
+def create_gt_tp_perfect() -> Perception:
+    return Perception(
+        name="criteria0",
+        condition=Criteria(
+            PassRate=99.0,
+            CriteriaMethod="num_gt_tp",
+            CriteriaLevel="perfect",
+            Filter=Filter(Distance=None),
+        ),
+    )
+
+
+def test_perception_frames_with_gt_are_counted_separately(
+    create_gt_tp_perfect: Perception,
+    create_frame_result: PerceptionFrameResult,
+    create_dynamic_object: DynamicObjectWithPerceptionResult,
+) -> None:
+    """A frame without ground truth is a Success of num_gt_tp, and is told apart in FramesWithGt."""
+    evaluation_item = create_gt_tp_perfect
+    result = create_frame_result
+
+    # no ground truth, one unrelated estimated object: counted as Success
+    result.pass_fail_result.fp_object_results = [create_dynamic_object]
+    frame_dict = evaluation_item.set_frame(result)
+    assert frame_dict["PassFail"]["Result"] == {"Total": "Success", "Frame": "Success"}
+    assert evaluation_item.summary == "criteria0 (Success): 1 / 1 -> 100.00%"
+    assert frame_dict["FramesWithGt"] == {"Total": 0, "Passed": 0}
+
+    # one ground truth, detected
+    result.pass_fail_result.fp_object_results = []
+    result.pass_fail_result.tp_object_results = [create_dynamic_object]
+    frame_dict = evaluation_item.set_frame(result)
+    assert evaluation_item.summary == "criteria0 (Success): 2 / 2 -> 100.00%"
+    assert frame_dict["FramesWithGt"] == {"Total": 1, "Passed": 1}
+
+    # one ground truth, missed
+    result.pass_fail_result.tp_object_results = []
+    result.pass_fail_result.fn_objects = [create_dynamic_object.estimated_object]
+    frame_dict = evaluation_item.set_frame(result)
+    assert frame_dict["PassFail"]["Result"] == {"Total": "Fail", "Frame": "Fail"}
+    assert evaluation_item.summary == "criteria0 (Fail): 2 / 3 -> 66.67%"
+    assert frame_dict["FramesWithGt"] == {"Total": 2, "Passed": 1}
+
+
+def test_perception_result_reports_frames_with_gt(
+    create_frame_result: PerceptionFrameResult,
+    create_dynamic_object: DynamicObjectWithPerceptionResult,
+) -> None:
+    """The verdict and the summary rest on frames without ground truth; FramesWithGt shows it."""
+    condition = Conditions(
+        Criterion=[
+            Criteria(
+                PassRate=99.0,
+                CriteriaMethod="num_gt_tp",
+                CriteriaLevel="perfect",
+                Filter=Filter(Distance=None),
+            )
+        ]
+    )
+    result = PerceptionResult(condition)
+    frame = create_frame_result
+    frame.pass_fail_result.fp_object_results = [create_dynamic_object]
+    for _ in range(3):
+        result.set_frame(frame, 0, {})
+
+    assert result.success is True
+    assert result.summary == "Passed: criteria_0 (Success): 3 / 3 -> 100.00%"
+    assert result.frame["criteria_0"]["FramesWithGt"] == {"Total": 0, "Passed": 0}
+
+    result.set_final_metrics({})
+    assert result.success is True
+    assert result.summary == "Passed: criteria_0 (Success): 3 / 3 -> 100.00%"
+    assert result.frame["FramesWithGt"] == {"criteria_0": {"Total": 0, "Passed": 0}}
