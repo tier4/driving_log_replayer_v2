@@ -296,6 +296,10 @@ Format of each frame:
         "Objects": {
           // Evaluated objects information. See the [json schema](../../driving_log_replayer_v2/config/perception/object_output_schema.json) for details.
         }
+      },
+      "FramesWithGt": {
+        "Total": "Number of counted frames so far which hold at least one Ground Truth after the filter",
+        "Passed": "Number of those frames which are Success"
       }
     },
     "criteria1": {
@@ -522,6 +526,26 @@ The final line also reports how much of the Ground Truth of the dataset was actu
   }
 }
 ```
+
+Frames with Ground Truth per criteria:
+
+A frame which holds no Ground Truth after the filter of the criteria but holds at least one recognition object is counted in the total of the criteria (for `num_gt_tp` it is a Success). `FramesWithGt` reports, per criteria, how many of the counted frames hold Ground Truth and how many of those are Success. It is written in each frame and in the final line, and does not change `Result.Success` or `Result.Summary`.
+
+```json
+{
+  "Frame": {
+    "FinalScore": {},
+    "FramesWithGt": {
+      "criteria0": {
+        "Total": "Number of counted frames which hold Ground Truth",
+        "Passed": "Number of those frames which are Success"
+      }
+    }
+  }
+}
+```
+
+A `Total` much lower than the total of the summary means that the pass rate of the criteria mostly rests on frames without Ground Truth.
 
 A `Coverage` lower than expected means that Ground Truth frames of the dataset were never scored, e.g. because no objects message was published close enough to the annotation, so neither the TP nor the FN of those frames are in the metrics.
 
