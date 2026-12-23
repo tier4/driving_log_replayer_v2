@@ -54,6 +54,10 @@ UNIT_MAP = {
 }
 
 
+class DroppedMessagesError(RuntimeError):
+    """Evaluation messages of the rosbag were lost before they could be evaluated."""
+
+
 class RosBagManager:
     """
     A class to manage rosbag reading and writing.
@@ -114,6 +118,11 @@ class RosBagManager:
                 self._writer.create_topic(topic_type)
 
         self._evaluation_topics = evaluation_topics
+        # evaluation messages read from the rosbag and the ones which were not yielded
+        self._num_read = 0
+        self._num_dropped_on_overflow = 0
+        self._num_dropped_without_transform = 0
+        self._num_remaining = 0
         self._tf_buffer = Buffer()
         self._localization_kinematic_state = None
 
@@ -220,6 +229,7 @@ class RosBagManager:
 
             # store for evaluation
             elif topic_name in self._evaluation_topics:
+                self._num_read += 1
                 if allow_future_tf:
                     pending.append((topic_name, msg, subscribed_timestamp_nanosec))
                     if len(pending) > self.MAX_PENDING_MESSAGES:
@@ -227,6 +237,7 @@ class RosBagManager:
                             "Pending queue exceeded maximum size. Oldest message will be dropped."
                         )
                         pending.popleft()
+                        self._num_dropped_on_overflow += 1
                 else:
                     yield topic_name, msg, subscribed_timestamp_nanosec
 
@@ -247,6 +258,7 @@ class RosBagManager:
                             "Transform is not available for a message older than the tf buffer. This message will be dropped."
                         )
                         pending.popleft()
+                        self._num_dropped_without_transform += 1
                     else:
                         break
 
@@ -254,10 +266,71 @@ class RosBagManager:
             self._logger.warning(
                 "Pending messages remain after reading all messages. These messages will be dropped."
             )
+        self._num_remaining = len(pending)
 
         self._last_subscribed_timestamp_nanosec = subscribed_timestamp_nanosec
         self._save_node_processing_time()
         del self._reader
+
+    def get_message_counts(self) -> dict[str, int]:
+        """
+        Get how many evaluation messages were read from the rosbag and how many were not yielded.
+
+        Returns:
+            dict[str, int]: `Read` is the number of evaluation messages in the rosbag, `Evaluated`
+                the number yielded by `read_messages()`, `DroppedOnOverflow` the number dropped
+                because the pending queue was full, `DroppedWithoutTransform` the number dropped
+                because they are older than the tf buffer and `Remaining` the number still waiting
+                for a transform at the end of the rosbag.
+
+        """
+        num_not_evaluated = (
+            self._num_dropped_on_overflow
+            + self._num_dropped_without_transform
+            + self._num_remaining
+        )
+        return {
+            "Read": self._num_read,
+            "Evaluated": self._num_read - num_not_evaluated,
+            "DroppedOnOverflow": self._num_dropped_on_overflow,
+            "DroppedWithoutTransform": self._num_dropped_without_transform,
+            "Remaining": self._num_remaining,
+        }
+
+    def raise_if_messages_dropped(self) -> None:
+        """
+        Raise if evaluation messages which should have been evaluated were lost.
+
+        The last message of each evaluation topic is often stamped after the last /tf of the
+        rosbag and remains at the end, so that many remaining messages are accepted. A message
+        dropped because the pending queue was full, more remaining messages than that, or no
+        evaluated message at all mean that the result is built from fewer frames than the rosbag
+        holds.
+
+        Raises:
+            DroppedMessagesError: If evaluation messages were lost.
+
+        """
+        counts = self.get_message_counts()
+        num_acceptable_remaining = len(self._evaluation_topics)
+        description = (
+            f"read {counts['Read']}, evaluated {counts['Evaluated']}, "
+            f"dropped on queue overflow {counts['DroppedOnOverflow']}, "
+            f"dropped without transform {counts['DroppedWithoutTransform']}, "
+            f"remaining at the end {counts['Remaining']} (up to {num_acceptable_remaining} accepted)"
+        )
+        # a warning when a message was not evaluated, next to the warnings logged while reading
+        log_level = logging.INFO if counts["Read"] == counts["Evaluated"] else logging.WARNING
+        self._logger.log(log_level, "Evaluation messages: %s", description)
+        if counts["Read"] == 0:
+            return
+        if (
+            counts["DroppedOnOverflow"] > 0
+            or counts["Remaining"] > num_acceptable_remaining
+            or counts["Evaluated"] == 0
+        ):
+            err_msg = f"Evaluation messages were lost while reading the rosbag: {description}"
+            raise DroppedMessagesError(err_msg)
 
     def _is_can_lookup_transform(self, stamp: Stamp) -> bool:
         """

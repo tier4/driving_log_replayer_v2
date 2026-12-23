@@ -302,6 +302,14 @@ class Runner(ABC):
         if self._enable_analysis == "true":
             self._analysis()
 
+    def raise_if_messages_dropped(self) -> None:
+        """
+        Raise if the rosbag reader lost evaluation messages. Call this after `evaluate()`.
+
+        The results are complete on disk at that point; the caller marks the case as failed.
+        """
+        self._rosbag_manager.raise_if_messages_dropped()
+
     def _evaluate_frame(
         self, topic_name: str, msg: Any, subscribed_timestamp_nanosec: int
     ) -> FrameResult:
