@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError
 from launch import LaunchContext
 from launch.actions import GroupAction
 from launch.actions import IncludeLaunchDescription
@@ -132,9 +133,24 @@ def launch_camera_2d_detector(context: LaunchContext) -> list:
 
 
 def get_control_param_path(*param_file: str) -> str:
-    return Path(
-        get_package_share_directory("autoware_launch"), "config", "control", *param_file
-    ).as_posix()
+    # The location of the control parameters depends on the pilot-auto branch:
+    #   autoware_launch/config/control/<node>/ (autoware_launch.x2, e.g. feat/v4.4/e2e)
+    #   tier4_control_launch/config/<node>/ (launcher in pilot-auto, e.g. main, plancont/dev)
+    candidates = [
+        ("autoware_launch", "config", "control"),
+        ("tier4_control_launch", "config"),
+    ]
+    for package, *sub_dirs in candidates:
+        try:
+            param_path = Path(get_package_share_directory(package), *sub_dirs, *param_file)
+        except PackageNotFoundError:
+            continue
+        if param_path.exists():
+            return param_path.as_posix()
+    err_msg = (
+        f"control parameter file {Path(*param_file)} is not found in {[c[0] for c in candidates]}"
+    )
+    raise FileNotFoundError(err_msg)
 
 
 def get_vehicle_info_param_path(context: LaunchContext) -> str:
