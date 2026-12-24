@@ -148,8 +148,8 @@ class CriteriaMethod(Enum):
         - NUM_TP: TP (or TN) rate for all estimated and GT objects `NumTP / (NumTP + NumFP)`.
         - NUM_GT_TP: TP (or TN) rate for all GT objects `NumTP / NumGT`.
         - LABEL: Whether label is correct or not.
-        - VELOCITY_X_ERROR: Error of x direction velocity [m/s].
-        - VELOCITY_Y_ERROR: Error of y direction velocity [m/s].
+        - VELOCITY_X_ERROR: Absolute error of x direction velocity [m/s].
+        - VELOCITY_Y_ERROR: Absolute error of y direction velocity [m/s].
         - SPEED_ERROR: Error of speed [m/s].
         - YAW_ERROR: Error of yaw [rad].
         - METRICS_SCORE: Accuracy score for classification, otherwise mAP score is used.
@@ -343,7 +343,7 @@ class VelocityXError(CriteriaMethodImpl):
                 if err is None:
                     logging.warning("Velocity is None")
                     continue
-                errors.append(err[0])
+                errors.append(abs(err[0]))
         return 0.0 if len(errors) == 0 else np.mean(errors)
 
     @property
@@ -366,7 +366,7 @@ class VelocityYError(CriteriaMethodImpl):
                 if err is None:
                     logging.warning("Velocity is None")
                     continue
-                errors.append(err[1])
+                errors.append(abs(err[1]))
         return 0.0 if len(errors) == 0 else np.mean(errors)
 
     @property
