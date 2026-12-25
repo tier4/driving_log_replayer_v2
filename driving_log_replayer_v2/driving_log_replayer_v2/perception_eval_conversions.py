@@ -127,14 +127,16 @@ def uuid_from_ros_msg(ros_uuid: np.ndarray) -> str:
     """
     Convert uuid from unique_identifier_msgs.msg.UUID to string.
 
+    Each byte is written as two hexadecimal digits, so different uuids always give different strings.
+
     Args:
     ----
         ros_uuid (np.ndarray): (16,) in uint8
     Returns:
-        uuid (str)
+        uuid (str): 32 hexadecimal digits
 
     """
-    return "".join([str(uuid_) for uuid_ in ros_uuid])
+    return "".join([f"{int(uuid_):02x}" for uuid_ in ros_uuid])
 
 
 def object_state_to_ros_box_and_uuid(

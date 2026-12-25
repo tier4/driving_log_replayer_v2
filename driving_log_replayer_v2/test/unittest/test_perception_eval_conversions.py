@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import inspect
+import struct
 
 from autoware_perception_msgs.msg import DetectedObject
 from autoware_perception_msgs.msg import ObjectClassification
@@ -28,6 +29,7 @@ from geometry_msgs.msg import Polygon as RosPolygon
 from geometry_msgs.msg import Pose
 from geometry_msgs.msg import Quaternion as RosQuaternion
 from geometry_msgs.msg import Vector3
+import numpy as np
 from perception_eval.common.object import DynamicObject
 from perception_eval.common.shape import ShapeType
 from perception_eval.config import PerceptionEvaluationConfig
@@ -35,6 +37,7 @@ from pyquaternion.quaternion import Quaternion
 import pytest
 from shapely.geometry import Polygon
 from std_msgs.msg import Header
+from unique_identifier_msgs.msg import UUID
 
 from driving_log_replayer_v2.perception_eval_conversions import (
     DYNAMIC_OBJECT_ACCEPTS_EXISTENCE_PROBABILITY,
@@ -44,6 +47,7 @@ from driving_log_replayer_v2.perception_eval_conversions import list_dynamic_obj
 from driving_log_replayer_v2.perception_eval_conversions import orientation_from_ros_msg
 from driving_log_replayer_v2.perception_eval_conversions import position_from_ros_msg
 from driving_log_replayer_v2.perception_eval_conversions import unix_time_microsec_from_ros_msg
+from driving_log_replayer_v2.perception_eval_conversions import uuid_from_ros_msg
 
 
 def test_unix_time_from_ros_msg() -> None:
@@ -180,3 +184,60 @@ def test_list_dynamic_object_from_ros_msg_passes_existence_probability(
 def test_dynamic_object_accepts_existence_probability_matches_perception_eval() -> None:
     expected = "existence_probability" in inspect.signature(DynamicObject.__init__).parameters
     assert DYNAMIC_OBJECT_ACCEPTS_EXISTENCE_PROBABILITY is expected
+
+
+def create_counter_uuid(count: int, prefix: int = 0x94DAB2F0B69C93EE) -> np.ndarray:
+    """Return a UUID as a tracker that numbers its objects fills it: a counter and a fixed prefix."""
+    return UUID(uuid=list(struct.pack("<QQ", count, prefix))).uuid
+
+
+def test_uuid_from_ros_msg_is_fixed_width_hex() -> None:
+    assert uuid_from_ros_msg(UUID(uuid=list(range(16))).uuid) == "000102030405060708090a0b0c0d0e0f"
+    assert uuid_from_ros_msg(UUID(uuid=[255] * 16).uuid) == "f" * 32
+    assert uuid_from_ros_msg(UUID().uuid) == "0" * 32
+
+
+def test_uuid_from_ros_msg_same_uuid_gives_same_string() -> None:
+    assert uuid_from_ros_msg(create_counter_uuid(233)) == uuid_from_ros_msg(
+        create_counter_uuid(233)
+    )
+    # the element type of the input does not matter
+    assert uuid_from_ros_msg(list(range(16))) == uuid_from_ros_msg(np.arange(16, dtype=np.uint8))
+
+
+@pytest.mark.parametrize(
+    ("uuid_a", "uuid_b"),
+    [
+        # the decimal numbers 233, 0 and 23, 30 read the same when they are joined without a separator
+        ([233, 0] + [0] * 14, [23, 30] + [0] * 14),
+        ([1, 11] + [0] * 14, [11, 1] + [0] * 14),
+        # the 233rd and the 7703rd object of a tracker that numbers its objects
+        (create_counter_uuid(233).tolist(), create_counter_uuid(23 + 30 * 256).tolist()),
+    ],
+)
+def test_uuid_from_ros_msg_different_uuids_give_different_strings(
+    uuid_a: list[int], uuid_b: list[int]
+) -> None:
+    assert uuid_a != uuid_b
+    assert uuid_from_ros_msg(UUID(uuid=uuid_a).uuid) != uuid_from_ros_msg(UUID(uuid=uuid_b).uuid)
+
+
+def test_uuid_from_ros_msg_is_unique_for_numbered_objects() -> None:
+    num_objects = 30000
+    strings = {uuid_from_ros_msg(create_counter_uuid(count)) for count in range(1, num_objects + 1)}
+    assert len(strings) == num_objects
+
+
+def test_list_dynamic_object_from_ros_msg_keeps_different_objects_apart() -> None:
+    """Two tracked objects of one message with different UUIDs do not get the same uuid."""
+    evaluation_config = create_evaluation_config()
+    _, tracked_a, _ = create_ros_objects(1.0)
+    _, tracked_b, _ = create_ros_objects(1.0)
+    tracked_a.object_id.uuid = create_counter_uuid(233)
+    tracked_b.object_id.uuid = create_counter_uuid(23 + 30 * 256)
+    estimated_objects = list_dynamic_object_from_ros_msg(
+        1234567890123456, [tracked_a, tracked_b], evaluation_config
+    )
+    assert isinstance(estimated_objects, list)
+    assert len(estimated_objects) == 2  # noqa
+    assert estimated_objects[0].uuid != estimated_objects[1].uuid
