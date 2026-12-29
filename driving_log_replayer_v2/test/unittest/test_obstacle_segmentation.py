@@ -81,6 +81,24 @@ def test_polygon_clockwise_ng() -> None:
         )
 
 
+def test_polygon_clockwise_non_axis_aligned_ok() -> None:
+    # Signed area uses (x2 - x1) * (y1 + y2); fails if p2[1] is duplicated.
+    ProposedAreaCondition(
+        polygon_2d=[[6.0, 4.0], [7.0, 5.0], [9.0, 3.0]],
+        z_min=0.0,
+        z_max=1.5,
+    )
+
+
+def test_polygon_clockwise_non_axis_aligned_ng() -> None:
+    with pytest.raises(ValidationError, match=r"polygon_2d is not clockwise"):
+        ProposedAreaCondition(
+            polygon_2d=[[8.0, 7.0], [7.0, 8.0], [4.0, 0.0]],
+            z_min=0.0,
+            z_max=1.5,
+        )
+
+
 @pytest.fixture
 def create_frame_result() -> SensingFrameResult:
     return SensingFrameResult(
