@@ -24,12 +24,14 @@ from perception_eval.evaluation.result.object_result import DynamicObjectWithPer
 from perception_eval.evaluation.result.perception_frame_config import CriticalObjectFilterConfig
 from perception_eval.evaluation.result.perception_frame_config import PerceptionPassFailConfig
 from perception_eval.evaluation.result.perception_frame_result import PerceptionFrameResult
+from pydantic import ValidationError
 import pytest
 
 from driving_log_replayer_v2.scenario import load_sample_scenario
 from driving_log_replayer_v2.traffic_light.models import Criteria
 from driving_log_replayer_v2.traffic_light.models import Filter
 from driving_log_replayer_v2.traffic_light.models import Perception
+from driving_log_replayer_v2.traffic_light.models import Region
 from driving_log_replayer_v2.traffic_light.models import TrafficLightScenario
 
 
@@ -236,3 +238,30 @@ def test_perception_fail_tp_hard(
         },
         "Scores": {"num_tp": 50.0},
     }
+
+
+def test_region_valid() -> None:
+    region = Region(x_position="0,50", y_position="-10.5,10.5")
+    assert region.x_position == (0.0, 50.0)
+    assert region.y_position == (-10.5, 10.5)
+
+
+def test_region_none() -> None:
+    region = Region(x_position=None, y_position=None)
+    assert region.x_position is None
+    assert region.y_position is None
+
+
+@pytest.mark.parametrize("value", [",10", "10,", ","])
+def test_region_missing_bound(value: str) -> None:
+    with pytest.raises(ValidationError, match=r"both min and max values must be specified\."):
+        Region(x_position=value)
+
+
+@pytest.mark.parametrize("value", ["50,10", "10,10"])
+def test_region_invalid_order(value: str) -> None:
+    with pytest.raises(
+        ValidationError,
+        match=r"is not valid region range, expected ordering min,max with min < max\.",
+    ):
+        Region(x_position=value)
