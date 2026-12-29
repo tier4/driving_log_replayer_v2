@@ -295,7 +295,7 @@ class JsonlParser:
                         [
                             detection_info.annotation_position.x,
                             detection_info.annotation_position.y,
-                            frame.result,
+                            frame.result.get("Frame", ""),
                         ],
                     )
         return ret
@@ -328,12 +328,13 @@ class JsonlParser:
         for frame in self.detection:
             for detection_info in frame.detection_info.values():
                 if detection_info.annotation_distance is not None:
-                    y_val = 1 if frame.result == "Success" else 0
+                    frame_result = frame.result.get("Frame", "")
+                    y_val = 1 if frame_result == "Success" else 0
                     ret.append(
                         [
                             detection_info.annotation_distance,
                             y_val,
-                            frame.result,
+                            frame_result,
                         ],
                     )
         return ret
@@ -348,7 +349,7 @@ class JsonlParser:
                         {
                             "x": i,
                             "y": detection_info.annotation_distance,
-                            "color": detection.result,
+                            "color": detection.result.get("Frame", ""),
                             "number": frame.frame_name,
                             "timestamp_ros": stamp.timestamp_ros,
                             "annotation_stamp": detection_info.annotation_stamp,
@@ -433,7 +434,7 @@ class JsonlParser:
                 {
                     "x": frame.frame,
                     "y": frame.pointcloud_points,
-                    "color": frame.result,
+                    "color": frame.result.get("Frame", ""),
                     "超近傍": frame.get_points_within_dist(fp_dist.very_near),
                     "近傍": frame.get_points_within_dist(fp_dist.near),
                     "中距離": frame.get_points_within_dist(fp_dist.medium),
@@ -453,7 +454,7 @@ class JsonlParser:
         """
         ret = []
         for frame in self.non_detection:
-            if frame.result != "":
+            if frame.result.get("Frame"):
                 ret.append(
                     {
                         "x": frame.ego_position.x,
