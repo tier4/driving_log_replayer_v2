@@ -737,7 +737,7 @@ class PerceptionReproducerEvaluator(DLREvaluatorV2):
         """Override timer_cb to register timeout check and clock stop handler."""
         super().timer_cb(
             register_loop_func=self._check_timeout_conditions,
-            register_shutdown_func=self._handle_test_termination,
+            register_shutdown_func=self._handle_ros_clock_stopped,
         )
 
     def _handle_test_termination(self, reason: str, *, is_pass: bool = True) -> None:
