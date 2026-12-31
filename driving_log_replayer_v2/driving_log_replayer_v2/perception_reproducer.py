@@ -122,6 +122,7 @@ class EgoKinematicConditionBase(BaseModel):
 
 class EgoKinematicCondition(EgoKinematicConditionBase):
     condition_class: Literal["ego_kinematic"] = "ego_kinematic"
+    condition_type: Literal["any_of", "all_of"] = "all_of"
 
 
 class EgoKinematicTriggerCondition(EgoKinematicConditionBase):
@@ -271,9 +272,7 @@ class EgoKinematic(EvaluationItem):
         position_y = msg.pose.pose.position.y
         longitudinal_velocity = msg.twist.twist.linear.x
         longitudinal_acceleration = (
-            acceleration_msg.accel.accel.linear.x
-            if acceleration_msg is not None
-            else float_info.nan
+            acceleration_msg.accel.accel.linear.x if acceleration_msg is not None else math.nan
         )
         result_info = {
             "PositionX": position_x,
